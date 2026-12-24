@@ -488,8 +488,9 @@ export class WebGLTileRenderer {
     const bundle = isUint16 ? this.fluoUint16Prog : this.fluoNormProg;
     this.useCameraUniforms(bundle);
 
-    const minVal = entry.format === 'r8' ? ch.min / 255 : ch.min;
-    const maxVal = entry.format === 'r8' ? ch.max / 255 : ch.max;
+    const isNormByte = entry.format === 'r8' || entry.format === 'rgba8';
+    const minVal = isNormByte ? ch.min / 255 : ch.min;
+    const maxVal = isNormByte ? ch.max / 255 : ch.max;
 
     gl.uniform1i(bundle.u_tex, 0);
     if (isUint16) {

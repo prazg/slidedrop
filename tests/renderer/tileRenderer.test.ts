@@ -634,6 +634,28 @@ describe('WebGLTileRenderer', () => {
     expect(mock.uploads[1].internalFormat).toBe(mock.spies.R32F);
     expect(mock.uniformValues.get('u_min')?.[0]).toBeCloseTo(-0.5, 6);
     expect(mock.uniformValues.get('u_max')?.[0]).toBeCloseTo(12.5, 6);
+
+    const rgbaFluoSlide = makeSlide('rgba-fluo-slide', 'fluorescence', 'uint8', () =>
+      Promise.resolve({
+        width: 64,
+        height: 64,
+        channels: 4,
+        dtype: 'uint8',
+        data: new Uint8Array(64 * 64 * 4),
+        byteLength: 64 * 64 * 4,
+      })
+    );
+    renderer.setSlide(rgbaFluoSlide);
+    renderer.setChannelConfigs([
+      { index: 0, visible: true, color: [0, 255, 255], min: 51, max: 204, gamma: 1, opacity: 1 },
+    ]);
+    renderer.render();
+    await flushMicrotasks();
+    renderer.render();
+
+    expect(mock.uploads[2].internalFormat).toBe(mock.spies.RGBA8);
+    expect(mock.uniformValues.get('u_min')?.[0]).toBeCloseTo(51 / 255, 6);
+    expect(mock.uniformValues.get('u_max')?.[0]).toBeCloseTo(204 / 255, 6);
   });
 
   it('skips onTilesUpdated when createTexture fails or data shape is unsupported, and does not infinitely retry permanent fetch failures', async () => {

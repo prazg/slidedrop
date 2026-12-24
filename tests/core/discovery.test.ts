@@ -221,7 +221,77 @@ describe('discoverDatasets', () => {
       expect(d.extraMetadata?.tissue_lowres_scalef).toBe('0.02');
       expect(d.extraMetadata?.spot_diameter_fullres).toBe('145.5');
       expect(d.extraMetadata?.fiducial_diameter_fullres).toBe('234.2');
+      expect(d.extraMetadata?.calibrationSource).toBe('Visium scalefactors');
     }
+
+    const expectedFullMpp = 55 / 145.5;
+    expect(Number(result.datasets[0].extraMetadata?.mppX)).toBeCloseTo(expectedFullMpp, 6);
+    expect(Number(result.datasets[0].extraMetadata?.mppY)).toBeCloseTo(expectedFullMpp, 6);
+    expect(Number(result.datasets[1].extraMetadata?.mppX)).toBeCloseTo(expectedFullMpp / 0.08, 6);
+    expect(Number(result.datasets[2].extraMetadata?.mppX)).toBeCloseTo(expectedFullMpp / 0.02, 6);
+  });
+
+  it('derives Visium HD mppX/mppY from microns_per_pixel and does not apply 55um spot rule when bin_size_um is set', async () => {
+    const hdScalefactors = JSON.stringify({
+      microns_per_pixel: 0.2738,
+      bin_size_um: 8,
+      spot_diameter_fullres: 29.2,
+      tissue_hires_scalef: 0.1,
+      tissue_lowres_scalef: 0.025,
+    });
+
+    const hdResult = await discoverDatasets({
+      files: [
+        makeTextFile('visium_hd/spatial/scalefactors_json.json', hdScalefactors),
+        makeBinaryFile('visium_hd/spatial/tissue_lowres_image.png'),
+        makeBinaryFile('visium_hd/spatial/tissue_hires_image.png'),
+        makeBinaryFile('visium_hd/CytAssist_HD.btf'),
+      ],
+      directories: [],
+    });
+
+    expect(Number(hdResult.datasets[0].extraMetadata?.mppX)).toBeCloseTo(0.2738, 6);
+    expect(Number(hdResult.datasets[0].extraMetadata?.mppY)).toBeCloseTo(0.2738, 6);
+    expect(hdResult.datasets[0].extraMetadata?.calibrationSource).toBe('Visium scalefactors');
+    expect(Number(hdResult.datasets[1].extraMetadata?.mppX)).toBeCloseTo(0.2738 / 0.1, 6);
+    expect(Number(hdResult.datasets[2].extraMetadata?.mppX)).toBeCloseTo(0.2738 / 0.025, 6);
+
+    const binOnlyScalefactors = JSON.stringify({
+      bin_size_um: 8,
+      spot_diameter_fullres: 29.2,
+      tissue_hires_scalef: 0.1,
+    });
+    const binOnlyResult = await discoverDatasets({
+      files: [
+        makeTextFile('visium_bin/spatial/scalefactors_json.json', binOnlyScalefactors),
+        makeBinaryFile('visium_bin/CytAssist_HD.btf'),
+      ],
+      directories: [],
+    });
+    expect(binOnlyResult.datasets[0].extraMetadata?.mppX).toBeUndefined();
+  });
+
+  it('warns on missing leading 0000 and handles huge focus index gaps without looping millions of times', async () => {
+    const leadingMissing = await discoverDatasets({
+      files: [
+        makeBinaryFile('morphology_focus/morphology_focus_0002.ome.tif'),
+        makeBinaryFile('morphology_focus/morphology_focus_0003.ome.tif'),
+      ],
+      directories: [],
+    });
+    expect(leadingMissing.warnings).toHaveLength(1);
+    expect(leadingMissing.warnings[0]).toContain('0000');
+    expect(leadingMissing.warnings[0]).toContain('0001');
+
+    const hugeGap = await discoverDatasets({
+      files: [
+        makeBinaryFile('morphology_focus/morphology_focus_0000.ome.tif'),
+        makeBinaryFile('morphology_focus/morphology_focus_9999999.ome.tif'),
+      ],
+      directories: [],
+    });
+    expect(hugeGap.warnings).toHaveLength(1);
+    expect(hugeGap.warnings[0]).toMatch(/0000001–9999998/);
   });
 
   it('identifies lazy OME-Zarr v0.4 (.zattrs) handle without calling listFiles()', async () => {

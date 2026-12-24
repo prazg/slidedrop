@@ -32,6 +32,8 @@ import { ZStackBar } from './ZStackBar';
 export interface ViewportCanvasHandle {
   fitToSlide: () => void;
   zoomOneToOne: () => void;
+  zoomIn: () => void;
+  zoomOut: () => void;
   rotate90: () => void;
   resetRotation: () => void;
   getCanvas: () => HTMLCanvasElement | null;
@@ -49,6 +51,7 @@ export interface ViewportCanvasProps {
   tool: ViewerTool;
   measurements: MeasurementItem[];
   cursorSlidePos: MeasurementPoint | null;
+  minimapVisible?: boolean;
   onZChange: (z: number) => void;
   onAddMeasurement: (item: MeasurementItem) => void;
   onRemoveMeasurement: (id: string) => void;
@@ -57,6 +60,28 @@ export interface ViewportCanvasProps {
 
 const MIN_ZOOM_FLOOR = 1e-4;
 const MAX_ZOOM = 32;
+
+export function deduplicateMeasurementPoints(
+  points: MeasurementPoint[],
+  zoom: number
+): MeasurementPoint[] {
+  const deduped: MeasurementPoint[] = [];
+  const safeZoom = Math.max(zoom, 1e-9);
+  for (const pt of points) {
+    const prev = deduped[deduped.length - 1];
+    if (!prev) {
+      deduped.push(pt);
+      continue;
+    }
+    const slideDist = Math.hypot(pt.x - prev.x, pt.y - prev.y);
+    const screenDist = slideDist * safeZoom;
+    if (slideDist < 1e-3 || screenDist < 2) {
+      continue;
+    }
+    deduped.push(pt);
+  }
+  return deduped;
+}
 
 function getMinZoom(slideW: number, slideH: number, viewW: number, viewH: number): number {
   const fit = Math.min(viewW / Math.max(1, slideW), viewH / Math.max(1, slideH));
@@ -74,6 +99,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       tool,
       measurements,
       cursorSlidePos,
+      minimapVisible = true,
       onZChange,
       onAddMeasurement,
       onRemoveMeasurement,
@@ -153,6 +179,28 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       updateCamera({ ...cur, zoom: 1 });
     }, [updateCamera]);
 
+    const zoomByFactor = useCallback(
+      (factor: number) => {
+        const { w, h } = viewSizeRef.current;
+        const minZ = getMinZoom(source.metadata.width, source.metadata.height, w, h);
+        const next = zoomAtPoint(
+          cameraRef.current,
+          w,
+          h,
+          w * 0.5,
+          h * 0.5,
+          factor,
+          minZ,
+          MAX_ZOOM
+        );
+        updateCamera(next);
+      },
+      [source.metadata.height, source.metadata.width, updateCamera]
+    );
+
+    const zoomIn = useCallback(() => zoomByFactor(1.5), [zoomByFactor]);
+    const zoomOut = useCallback(() => zoomByFactor(1 / 1.5), [zoomByFactor]);
+
     const rotate90 = useCallback(() => {
       const cur = cameraRef.current;
       updateCamera({ ...cur, rotationRad: cur.rotationRad + Math.PI * 0.5 });
@@ -165,7 +213,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
 
     const commitDraftMeasurement = useCallback(() => {
       const kind = draftKindRef.current;
-      const pts = draftPointsRef.current;
+      const pts = deduplicateMeasurementPoints(draftPointsRef.current, cameraRef.current.zoom);
       if (!kind) return;
       const minPts = kind === 'area' ? 3 : 2;
       if (pts.length >= minPts) {
@@ -189,6 +237,8 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       () => ({
         fitToSlide,
         zoomOneToOne,
+        zoomIn,
+        zoomOut,
         rotate90,
         resetRotation,
         getCanvas: () => canvasRef.current,
@@ -199,6 +249,8 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       [
         fitToSlide,
         zoomOneToOne,
+        zoomIn,
+        zoomOut,
         rotate90,
         resetRotation,
         commitDraftMeasurement,
@@ -541,15 +593,17 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         )}
 
         {/* Bottom-left: Minimap */}
-        <div className="pointer-events-none absolute bottom-3 left-3 flex flex-col items-start gap-2">
-          <Minimap
-            source={source}
-            camera={camera}
-            viewWidth={viewSize.w}
-            viewHeight={viewSize.h}
-            onPanTo={(sx, sy) => updateCamera({ ...cameraRef.current, centerX: sx, centerY: sy })}
-          />
-        </div>
+        {minimapVisible && (
+          <div className="pointer-events-none absolute bottom-3 left-3 flex flex-col items-start gap-2">
+            <Minimap
+              source={source}
+              camera={camera}
+              viewWidth={viewSize.w}
+              viewHeight={viewSize.h}
+              onPanTo={(sx, sy) => updateCamera({ ...cameraRef.current, centerX: sx, centerY: sy })}
+            />
+          </div>
+        )}
 
         {/* Bottom-center: Z-Stack bar (only if sizeZ > 1) + cursor readout */}
         <div className="pointer-events-none absolute bottom-3 left-1/2 flex -translate-x-1/2 flex-col items-center gap-2">

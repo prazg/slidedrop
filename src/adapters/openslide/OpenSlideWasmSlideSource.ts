@@ -197,28 +197,46 @@ function wrapNativeSlide(slide: {
   };
 }
 
+let cachedWasmBinaryUrl: string | null = null;
+let cachedWasmBinaryPromise: Promise<ArrayBuffer> | null = null;
+
+function loadOpenSlideWasmBinary(wasmBinaryUrl: string): Promise<ArrayBuffer> {
+  if (!cachedWasmBinaryPromise || cachedWasmBinaryUrl !== wasmBinaryUrl) {
+    cachedWasmBinaryUrl = wasmBinaryUrl;
+    cachedWasmBinaryPromise = fetch(wasmBinaryUrl)
+      .then(async (response) => {
+        if (!response.ok) {
+          cachedWasmBinaryPromise = null;
+          cachedWasmBinaryUrl = null;
+          throw new SlideLoadError(
+            'DECODE_FAILED',
+            `Failed to fetch OpenSlide WASM binary (${response.status}).`,
+            { hint: 'Ensure assets/openslide/openslide.wasm is served alongside the application.' }
+          );
+        }
+        return await response.arrayBuffer();
+      })
+      .catch((err) => {
+        cachedWasmBinaryPromise = null;
+        cachedWasmBinaryUrl = null;
+        throw err;
+      });
+  }
+  return cachedWasmBinaryPromise;
+}
+
 async function createDefaultOpenSlideBackend(): Promise<InternalOpenSlideBackend> {
   const { OpenSlide } = await import('@computationalpathologygroup/openslide-js');
   const { workerUrl, wasmJsUrl, wasmBinaryUrl } = resolveOpenSlideAssetUrls();
-  const response = await fetch(wasmBinaryUrl);
-  if (!response.ok) {
-    throw new SlideLoadError(
-      'DECODE_FAILED',
-      `Failed to fetch OpenSlide WASM binary (${response.status}).`,
-      { hint: 'Ensure assets/openslide/openslide.wasm is served alongside the application.' }
-    );
-  }
-  const wasmBinary = await response.arrayBuffer();
-  const workerCount = Math.min(
-    Math.max(1, typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 2 : 2),
-    4
-  );
+  const cachedBinary = await loadOpenSlideWasmBinary(wasmBinaryUrl);
 
+  // @computationalpathologygroup/openslide-js pins each opened slide to 1 worker,
+  // so spawn only 1 WASM worker per backend instance and pass a copy of the cached binary.
   const openslide = await OpenSlide.initialize({
-    workerCount,
+    workerCount: 1,
     workerFactory: () => new Worker(workerUrl, { type: 'module' }),
     wasmUrl: wasmJsUrl,
-    wasmBinary,
+    wasmBinary: cachedBinary.slice(0),
   });
 
   return {

@@ -1,6 +1,8 @@
 import { addDecoder, BaseDecoder, type ImageFileDirectory } from 'geotiff';
+import { decompress as fzstdDecompress } from 'fzstd';
 
 export const JP2K_TIFF_COMPRESSIONS = [33003, 33005, 34712] as const;
+export const ZSTD_TIFF_COMPRESSION = 50000;
 
 interface PendingDecode {
   resolve: (buffer: ArrayBuffer) => void;
@@ -156,6 +158,20 @@ class OpenJpegDecoder extends BaseDecoder {
   }
 }
 
+class FzstdDecoder extends BaseDecoder {
+  override decodeBlock(buffer: ArrayBufferLike): ArrayBufferLike {
+    const out = fzstdDecompress(new Uint8Array(buffer));
+    if (
+      out.buffer instanceof ArrayBuffer &&
+      out.byteOffset === 0 &&
+      out.byteLength === out.buffer.byteLength
+    ) {
+      return out.buffer;
+    }
+    return out.slice().buffer;
+  }
+}
+
 async function jp2kDecoderParameters(fileDirectory: ImageFileDirectory) {
   const isTiled = !fileDirectory.hasTag('StripOffsets');
   return {
@@ -188,4 +204,8 @@ export function registerOpenJpegDecoders(baseUrl?: string): void {
     jp2kDecoderParameters,
     false
   );
+  // Override geotiff's built-in zstddec WASM decoder (which fetches a data: URL
+  // blocked by connect-src 'self') with pure-JS fzstd on the caller thread so
+  // geotiff's Pool worker never falls back to zstddec.
+  addDecoder(ZSTD_TIFF_COMPRESSION, async () => FzstdDecoder, undefined, false);
 }

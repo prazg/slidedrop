@@ -103,10 +103,14 @@ async function loadSlideDropModules() {
   try {
     const discoveryMod = await vite.ssrLoadModule('/src/core/discovery.ts');
     const omeTiffMod = await vite.ssrLoadModule('/src/adapters/ome-tiff/OmeTiffSlideSource.ts');
+    const openSlideMod = await vite.ssrLoadModule(
+      '/src/adapters/openslide/OpenSlideWasmSlideSource.ts'
+    );
     return {
       vite,
       discoverDatasets: discoveryMod.discoverDatasets,
       OmeTiffAdapter: omeTiffMod.OmeTiffAdapter,
+      createOpenSlideWasmAdapter: openSlideMod.createOpenSlideWasmAdapter,
     };
   } catch (err) {
     await vite.close();
@@ -142,11 +146,17 @@ async function main() {
     console.log(`      ${fixture.url}`);
   }
 
-  // Verify SlideDrop discovery & OmeTiffAdapter modules load cleanly offline.
-  const { vite, discoverDatasets, OmeTiffAdapter } = await loadSlideDropModules();
+  // Verify SlideDrop discovery & adapter routing modules load cleanly offline.
+  const { vite, discoverDatasets, OmeTiffAdapter, createOpenSlideWasmAdapter } =
+    await loadSlideDropModules();
+  const openSlideAdapter = createOpenSlideWasmAdapter(undefined, () => true);
+  const isOpenSlideExclusive = (name) =>
+    ['.ndpi', '.scn', '.bif', '.mrxs', '.vms', '.vmu'].some((ext) =>
+      name.toLowerCase().endsWith(ext)
+    );
   try {
     if (DRY_RUN) {
-      const mockFiles = selected.map((f) => ({
+      const mockFiles = REAL_SLIDE_FIXTURES.map((f) => ({
         name: f.filename,
         path: f.filename,
         size: 1024,
@@ -154,19 +164,31 @@ async function main() {
         getFile: async () => new File([new Uint8Array([0x49, 0x49, 0x2a, 0x00])], f.filename),
       }));
       const discovered = await discoverDatasets({ files: mockFiles, directories: [] });
-      if (discovered.datasets.length !== selected.length) {
+      if (discovered.datasets.length !== REAL_SLIDE_FIXTURES.length) {
         throw new Error(
-          `Expected ${selected.length} discovered datasets in dry-run, got ${discovered.datasets.length}`
+          `Expected ${REAL_SLIDE_FIXTURES.length} discovered datasets in dry-run, got ${discovered.datasets.length}`
         );
       }
       for (const dataset of discovered.datasets) {
-        const canOpen = await OmeTiffAdapter.canOpen(dataset);
-        if (!canOpen) {
-          throw new Error(`OmeTiffAdapter.canOpen returned false for ${dataset.label}`);
+        if (isOpenSlideExclusive(dataset.label)) {
+          if (await OmeTiffAdapter.canOpen(dataset)) {
+            throw new Error(
+              `OmeTiffAdapter.canOpen must return false for OpenSlide-exclusive fixture ${dataset.label}`
+            );
+          }
+          if (!(await openSlideAdapter.canOpen(dataset))) {
+            throw new Error(
+              `OpenSlideWasmAdapter.canOpen returned false for ${dataset.label} (COI simulated)`
+            );
+          }
+        } else {
+          if (!(await OmeTiffAdapter.canOpen(dataset))) {
+            throw new Error(`OmeTiffAdapter.canOpen returned false for ${dataset.label}`);
+          }
         }
       }
       console.log(
-        `DRY-RUN OK: verified ${REAL_SLIDE_FIXTURES.length} fixture configs, discoverDatasets (${discovered.datasets.length} datasets), and OmeTiffAdapter.canOpen without network access.`
+        `DRY-RUN OK: verified ${REAL_SLIDE_FIXTURES.length} fixture configs, discoverDatasets (${discovered.datasets.length} datasets), OmeTiffAdapter routing, and OpenSlideWasmAdapter routing without network access.`
       );
       return;
     }
@@ -201,9 +223,22 @@ async function main() {
         throw new Error(`discoverDatasets found no dataset for ${fixture.filename}`);
       }
       const dataset = discovered.datasets[0];
-      const canOpen = await OmeTiffAdapter.canOpen(dataset);
-      if (!canOpen) {
-        throw new Error(`OmeTiffAdapter.canOpen returned false for ${fixture.filename}`);
+      if (isOpenSlideExclusive(fixture.filename)) {
+        if (await OmeTiffAdapter.canOpen(dataset)) {
+          throw new Error(
+            `OmeTiffAdapter.canOpen must return false for OpenSlide-exclusive ${fixture.filename}`
+          );
+        }
+        if (!(await openSlideAdapter.canOpen(dataset))) {
+          throw new Error(
+            `OpenSlideWasmAdapter.canOpen returned false for ${fixture.filename} (COI simulated)`
+          );
+        }
+      } else {
+        const canOpen = await OmeTiffAdapter.canOpen(dataset);
+        if (!canOpen) {
+          throw new Error(`OmeTiffAdapter.canOpen returned false for ${fixture.filename}`);
+        }
       }
 
       // Attempt header parsing via OmeTiffAdapter when supported (SVS/OME-TIFF).

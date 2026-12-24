@@ -159,7 +159,24 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
   zIndexRef.current = zIndex;
 
   useEffect(() => {
-    setCoiStatus(getCoiStatus());
+    let active = true;
+    const refresh = () => {
+      if (active) setCoiStatus(getCoiStatus());
+    };
+    refresh();
+
+    const sw = typeof navigator !== 'undefined' ? navigator.serviceWorker : undefined;
+    if (sw) {
+      sw.addEventListener?.('controllerchange', refresh);
+      if (sw.ready && typeof sw.ready.then === 'function') {
+        void sw.ready.then(refresh).catch(() => {});
+      }
+    }
+
+    return () => {
+      active = false;
+      sw?.removeEventListener?.('controllerchange', refresh);
+    };
   }, []);
 
   useEffect(() => {
@@ -269,12 +286,15 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
     ) => {
       if (files.length === 0 && directories.length === 0) return;
 
+      const seq = ++openSeqRef.current;
       setIsLoading(true);
       setLoadingLabel('Scanning local files…');
       setErrorBanner(null);
 
       try {
         const result = await discoverDatasets({ files, directories });
+        if (seq !== openSeqRef.current) return;
+
         setDatasets((prev) => {
           const seen = new Set(prev.map((d) => d.id));
           const merged = [...prev];
@@ -322,10 +342,13 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
           });
         }
       } catch (err) {
+        if (seq !== openSeqRef.current) return;
         setErrorBanner(toErrorBanner(err, 'local files'));
       } finally {
-        setIsLoading(false);
-        setLoadingLabel(null);
+        if (seq === openSeqRef.current) {
+          setIsLoading(false);
+          setLoadingLabel(null);
+        }
       }
     },
     [openDatasetEntry]
@@ -527,6 +550,13 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
     setMeasurements([]);
   }, []);
 
+  const setErrorMessage = useCallback(
+    (message: string, title = 'Unable to open dropped files', hint?: string) => {
+      setErrorBanner({ title, message, hint });
+    },
+    []
+  );
+
   const clearError = useCallback(() => {
     setErrorBanner(null);
   }, []);
@@ -582,6 +612,7 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
     addMeasurement,
     removeMeasurement,
     clearMeasurements,
+    setErrorMessage,
     clearError,
     dismissWarning,
     clearWarnings,

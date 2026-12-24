@@ -105,7 +105,12 @@ export function Minimap({ source, camera, viewWidth, viewHeight, onPanTo }: Mini
     source
       .getThumbnail(256)
       .then((thumb) => {
-        if (cancelled || !thumb || !thumbCanvasRef.current) return;
+        if (cancelled || !thumb || !thumbCanvasRef.current) {
+          if (isBitmap(thumb)) {
+            thumb.close?.();
+          }
+          return;
+        }
         const canvas = thumbCanvasRef.current;
         if (isBitmap(thumb)) {
           canvas.width = thumb.width;

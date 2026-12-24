@@ -1,11 +1,13 @@
 import { act, renderHook } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
+import * as discovery from '../../src/core/discovery';
 import { TileCache } from '../../src/core/tileCache';
 import {
   MAX_INITIAL_ACTIVE_CHANNELS,
   type ChannelHistogram,
   type SlideMetadata,
   type SlideSource,
+  type VirtualFile,
 } from '../../src/core/types';
 import {
   buildInitialChannelConfigs,
@@ -337,5 +339,112 @@ describe('viewerStore', () => {
 
     expect(result.current.getChannelHistogram(0)).toEqual(histB);
     expect(result.current.isChannelHistogramLoading(0)).toBe(false);
+  });
+
+  it('ignores stale ingestFilesAndDirs scan completions and supports setErrorMessage', async () => {
+    let resolveScan!: (res: discovery.DiscoveryResult) => void;
+    const discoverSpy = vi
+      .spyOn(discovery, 'discoverDatasets')
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveScan = resolve;
+          })
+      );
+
+    try {
+      const { result } = renderHook(() => useViewerStore());
+      const fakeFile: VirtualFile = {
+        name: 'slow.ome.tif',
+        path: 'slow.ome.tif',
+        size: 16,
+        slice: async () => new ArrayBuffer(0),
+        getFile: async () => new File([], 'slow.ome.tif'),
+      };
+
+      let scanPromise!: Promise<void>;
+      act(() => {
+        scanPromise = result.current.ingestFilesAndDirs([fakeFile], [], true);
+      });
+      expect(result.current.isLoading).toBe(true);
+
+      const newer = makeHighPlexSource('newer-slide', 3);
+      await act(async () => {
+        await result.current.openSlideSource(newer.source);
+      });
+      expect(result.current.source?.id).toBe('newer-slide');
+      expect(result.current.isLoading).toBe(false);
+
+      await act(async () => {
+        resolveScan({
+          datasets: [
+            {
+              id: 'stale-ds',
+              label: 'slow.ome.tif',
+              kind: 'single-slide',
+              primaryFile: fakeFile,
+              files: [fakeFile],
+              priority: 50,
+            },
+          ],
+          unsupported: [],
+          warnings: ['stale warning'],
+        });
+        await scanPromise;
+      });
+
+      expect(result.current.source?.id).toBe('newer-slide');
+      expect(result.current.datasets).toHaveLength(0);
+      expect(result.current.warnings).toHaveLength(0);
+
+      act(() => {
+        result.current.setErrorMessage('Dropped handle unreadable');
+      });
+      expect(result.current.errorBanner).toMatchObject({
+        message: 'Dropped handle unreadable',
+      });
+    } finally {
+      discoverSpy.mockRestore();
+    }
+  });
+
+  it('refreshes coiStatus.offlineReady when serviceWorker fires controllerchange', async () => {
+    let listener: (() => void) | null = null;
+    const fakeSw = {
+      controller: null as ServiceWorker | null,
+      register: vi.fn(),
+      ready: new Promise<ServiceWorkerRegistration>(() => {}),
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'controllerchange') listener = cb;
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'controllerchange' && listener === cb) listener = null;
+      }),
+    };
+    const origSw = Object.getOwnPropertyDescriptor(navigator, 'serviceWorker');
+    Object.defineProperty(navigator, 'serviceWorker', {
+      value: fakeSw,
+      configurable: true,
+    });
+
+    try {
+      const { result, unmount } = renderHook(() => useViewerStore());
+      expect(result.current.coiStatus.offlineReady).toBe(false);
+
+      fakeSw.controller = {} as ServiceWorker;
+      act(() => {
+        listener?.();
+      });
+      expect(result.current.coiStatus.offlineReady).toBe(true);
+
+      unmount();
+      expect(fakeSw.removeEventListener).toHaveBeenCalledWith(
+        'controllerchange',
+        expect.any(Function)
+      );
+    } finally {
+      if (origSw) Object.defineProperty(navigator, 'serviceWorker', origSw);
+      else delete (navigator as { serviceWorker?: unknown }).serviceWorker;
+    }
   });
 });

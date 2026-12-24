@@ -1,4 +1,4 @@
-import { fromBlob, GeoTIFF, GeoTIFFImage, type ImageFileDirectory } from 'geotiff';
+import { fromBlob, GeoTIFF, GeoTIFFImage, Pool, type ImageFileDirectory } from 'geotiff';
 import { SlideLoadError } from '../../core/errors';
 import type {
   AssociatedImageRef,
@@ -34,6 +34,8 @@ const TIFF_EXTENSIONS = ['.ome.tif', '.ome.tiff', '.tif', '.tiff', '.btf', '.qpt
 
 const VISIUM_TIFF_EXTENSIONS = ['.ome.tif', '.ome.tiff', '.tif', '.tiff', '.btf'];
 
+const OPENSLIDE_EXCLUSIVE_EXTENSIONS = ['.ndpi', '.scn', '.bif', '.mrxs', '.vms', '.vmu'];
+
 const SUPPORTED_COMPRESSIONS = new Set<number | undefined>([
   undefined,
   1, // Uncompressed
@@ -45,10 +47,56 @@ const SUPPORTED_COMPRESSIONS = new Set<number | undefined>([
   33003, // Aperio YCbCr JP2K (OpenJPEG WASM)
   33005, // Aperio RGB / Xenium JP2K (OpenJPEG WASM)
   34712, // Standard TIFF JP2K (OpenJPEG WASM)
-  34887, // LERC
-  50000, // Zstd
+  50000, // Zstd (pure-JS fzstd override, CSP-safe)
   50001, // WebP
 ]);
+
+let sharedGeotiffPool: Pool | null = null;
+
+function getGeotiffPool(): Pool | undefined {
+  if (
+    typeof Worker === 'undefined' ||
+    typeof URL?.createObjectURL !== 'function' ||
+    typeof Worker.prototype?.addEventListener !== 'function'
+  ) {
+    return undefined;
+  }
+  if (!sharedGeotiffPool) {
+    try {
+      sharedGeotiffPool = new Pool();
+    } catch {
+      return undefined;
+    }
+  }
+  return sharedGeotiffPool;
+}
+
+function resolveExtraMetadataMpp(
+  extraMetadata?: Record<string, string>
+): { mppX: number; mppY: number; calibrationSource: string } | undefined {
+  if (!extraMetadata) return undefined;
+  const rawX = extraMetadata.mppX ? Number.parseFloat(extraMetadata.mppX) : NaN;
+  const rawY = extraMetadata.mppY ? Number.parseFloat(extraMetadata.mppY) : NaN;
+  if (Number.isFinite(rawX) && rawX > 0) {
+    const mppY = Number.isFinite(rawY) && rawY > 0 ? rawY : rawX;
+    return {
+      mppX: rawX,
+      mppY,
+      calibrationSource: extraMetadata.calibrationSource || 'Dataset metadata',
+    };
+  }
+  if (extraMetadata.pixelSize) {
+    const px = Number.parseFloat(extraMetadata.pixelSize);
+    if (Number.isFinite(px) && px > 0) {
+      return {
+        mppX: px,
+        mppY: px,
+        calibrationSource: extraMetadata.calibrationSource || 'Xenium experiment.xenium',
+      };
+    }
+  }
+  return undefined;
+}
 
 const DEFAULT_CHANNEL_COLORS: Array<[number, number, number]> = [
   [0, 140, 255],
@@ -217,6 +265,10 @@ function buildPyramidLevels(levelImages: GeoTIFFImage[]): PyramidLevel[] {
 
 async function readAllTopLevelIfds(tiff: GeoTIFF): Promise<IfdEntry[]> {
   const entries: IfdEntry[] = [];
+  const visitedOffsets = new Set<number>();
+  if (Number.isFinite(tiff.firstIFDOffset) && tiff.firstIFDOffset > 0) {
+    visitedOffsets.add(tiff.firstIFDOffset);
+  }
   let index = 0;
 
   while (true) {
@@ -243,9 +295,11 @@ async function readAllTopLevelIfds(tiff: GeoTIFF): Promise<IfdEntry[]> {
       isTiled: tiled,
     });
 
-    if (!ifd.nextIFDByteOffset || ifd.nextIFDByteOffset === 0) {
+    const nextOffset = Number(ifd.nextIFDByteOffset ?? 0);
+    if (!Number.isFinite(nextOffset) || nextOffset <= 0 || visitedOffsets.has(nextOffset)) {
       break;
     }
+    visitedOffsets.add(nextOffset);
     index++;
   }
 
@@ -578,6 +632,8 @@ export class OmeTiffSlideSource implements SlideSource {
     const needsResample =
       window[2] - window[0] !== outWidth || window[3] - window[1] !== outHeight;
 
+    const pool = getGeotiffPool();
+
     if (this.metadata.renderMode === 'brightfield') {
       const pi = Number(image.fileDirectory.getValue('PhotometricInterpretation') ?? 2);
       const compression = Number(image.fileDirectory.getValue('Compression') ?? 1);
@@ -593,6 +649,7 @@ export class OmeTiffSlideSource implements SlideSource {
             interleave: true,
             width: needsResample ? outWidth : undefined,
             height: needsResample ? outHeight : undefined,
+            pool,
             signal,
           })
         : await image.readRGB({
@@ -600,6 +657,7 @@ export class OmeTiffSlideSource implements SlideSource {
             interleave: true,
             width: needsResample ? outWidth : undefined,
             height: needsResample ? outHeight : undefined,
+            pool,
             signal,
           });
 
@@ -623,6 +681,7 @@ export class OmeTiffSlideSource implements SlideSource {
       interleave: false,
       width: needsResample ? outWidth : undefined,
       height: needsResample ? outHeight : undefined,
+      pool,
       signal,
     });
     const firstBand = (rasters as ArrayLike<ArrayLike<number> & ArrayBufferView>)[0];
@@ -671,6 +730,7 @@ export class OmeTiffSlideSource implements SlideSource {
     const rgb = (await image.readRGB({
       interleave: true,
       enableAlpha: false,
+      pool: getGeotiffPool(),
     })) as unknown as ArrayLike<number>;
 
     const rgba = new Uint8ClampedArray(width * height * 4);
@@ -686,6 +746,9 @@ export class OmeTiffSlideSource implements SlideSource {
   }
 
   async sampleChannelHistogram(channel: number, z = 0): Promise<ChannelHistogram> {
+    if (this.closed) {
+      throw new SlideLoadError('ABORTED', 'Slide source is closed.');
+    }
     const ch = Math.max(0, Math.min(this.metadata.channels.length - 1, channel));
     const safeZ = Math.max(0, Math.min(this.metadata.sizeZ - 1, z));
     const binding = this.planeLookup(ch, safeZ, 0);
@@ -694,6 +757,7 @@ export class OmeTiffSlideSource implements SlideSource {
     const rasters = await lowestImage.readRasters({
       samples: [binding.sampleIndex],
       interleave: false,
+      pool: getGeotiffPool(),
     });
     const firstBand = (rasters as ArrayLike<ArrayLike<number> & ArrayBufferView>)[0];
     const data = normalizeTypedArray(firstBand);
@@ -838,12 +902,12 @@ async function openXeniumMorphologyFocus(entry: DatasetEntry): Promise<OmeTiffSl
   let mppY = primaryOme?.mppY;
   let calibrationSource = primaryOme?.calibrationSource;
 
-  if (mppX === undefined && entry.extraMetadata?.pixelSize) {
-    const px = Number.parseFloat(entry.extraMetadata.pixelSize);
-    if (Number.isFinite(px) && px > 0) {
-      mppX = px;
-      mppY = px;
-      calibrationSource = 'Xenium experiment.xenium';
+  if (mppX === undefined) {
+    const extraMpp = resolveExtraMetadataMpp(entry.extraMetadata);
+    if (extraMpp) {
+      mppX = extraMpp.mppX;
+      mppY = extraMpp.mppY;
+      calibrationSource = extraMpp.calibrationSource;
     }
   }
 
@@ -1106,14 +1170,58 @@ async function openSingleOmeTiff(
   const isBrightfieldRgb =
     spp >= 3 && (pi === 2 || pi === 5 || pi === 6) && (sizeC === 1 || ome.channels.length <= 1);
 
+  const packedMultiSample = spp >= sizeC && planeLevelImages.length <= sizeZ * sizeT;
+  const currentBase = basename(fileName).toLowerCase();
+  const hasTiffDataFiles = Boolean(ome.tiffDataFiles && ome.tiffDataFiles.length > 0);
+  const externalSiblingFiles = hasTiffDataFiles
+    ? Array.from(
+        new Set(
+          ome
+            .tiffDataFiles!.map((td) => basename(td.fileName))
+            .filter((name) => name.toLowerCase() !== currentBase)
+        )
+      )
+    : [];
+
+  let exposedChannelIndices: number[];
+  let missingFiles: string[] = [];
+
+  if (sizeC > 1 && externalSiblingFiles.length > 0) {
+    const matchingTds = ome.tiffDataFiles!.filter(
+      (td) => basename(td.fileName).toLowerCase() === currentBase
+    );
+    const matchedChannels = Array.from(new Set(matchingTds.map((td) => td.c))).sort(
+      (a, b) => a - b
+    );
+    if (matchedChannels.length > 0) {
+      exposedChannelIndices = matchedChannels;
+    } else {
+      const backedCount = Math.max(
+        1,
+        Math.min(sizeC, Math.floor(planeLevelImages.length / (sizeZ * sizeT)))
+      );
+      exposedChannelIndices = Array.from({ length: backedCount }, (_, i) => i);
+    }
+    missingFiles = externalSiblingFiles;
+  } else if (!packedMultiSample && planeLevelImages.length < sizeC * sizeZ * sizeT) {
+    const backedCount = Math.max(
+      1,
+      Math.min(sizeC, Math.floor(planeLevelImages.length / (sizeZ * sizeT)))
+    );
+    exposedChannelIndices = Array.from({ length: backedCount }, (_, i) => i);
+  } else {
+    exposedChannelIndices = Array.from({ length: sizeC }, (_, i) => i);
+  }
+
   const channels: ChannelMetadata[] = isBrightfieldRgb
     ? [{ index: 0, name: 'Brightfield RGB', defaultColor: [255, 255, 255] }]
-    : Array.from({ length: sizeC }, (_, idx) => {
-        const xmlCh = ome.channels[idx];
+    : exposedChannelIndices.map((origC, idx) => {
+        const xmlCh = ome.channels[origC];
         return {
           index: idx,
-          name: xmlCh?.name ?? `Channel ${idx}`,
-          defaultColor: xmlCh?.defaultColor ?? DEFAULT_CHANNEL_COLORS[idx % DEFAULT_CHANNEL_COLORS.length],
+          name: xmlCh?.name ?? `Channel ${origC}`,
+          defaultColor:
+            xmlCh?.defaultColor ?? DEFAULT_CHANNEL_COLORS[origC % DEFAULT_CHANNEL_COLORS.length],
           wavelengthNm: xmlCh?.wavelengthNm,
         };
       });
@@ -1122,12 +1230,12 @@ async function openSingleOmeTiff(
   let mppY = ome.mppY;
   let calibrationSource = ome.calibrationSource;
 
-  if (mppX === undefined && entry.extraMetadata?.pixelSize) {
-    const px = Number.parseFloat(entry.extraMetadata.pixelSize);
-    if (Number.isFinite(px) && px > 0) {
-      mppX = px;
-      mppY = px;
-      calibrationSource = 'Xenium experiment.xenium';
+  if (mppX === undefined) {
+    const extraMpp = resolveExtraMetadataMpp(entry.extraMetadata);
+    if (extraMpp) {
+      mppX = extraMpp.mppX;
+      mppY = extraMpp.mppY;
+      calibrationSource = extraMpp.calibrationSource;
     }
   }
 
@@ -1138,7 +1246,10 @@ async function openSingleOmeTiff(
     calibrationSource = resMpp.source;
   }
 
-  const packedMultiSample = spp >= sizeC && planeLevelImages.length <= sizeZ * sizeT;
+  const properties: Record<string, string> = { ...ome.properties };
+  if (missingFiles.length > 0) {
+    properties.missingFiles = missingFiles.join(', ');
+  }
 
   return new OmeTiffSlideSource({
     id: entry.id,
@@ -1157,7 +1268,7 @@ async function openSingleOmeTiff(
       mppY,
       calibrationSource,
       associatedImages: [],
-      properties: { ...ome.properties },
+      properties,
       rawOmeXml: primary.description,
     },
     tiffs: [tiff],
@@ -1173,10 +1284,18 @@ async function openSingleOmeTiff(
         const ztIdx = parseDimensionOrderIndices(ome.dimensionOrder, 1, sizeZ, sizeT, 0, z, t);
         return {
           levelImages: planeLevelImages[ztIdx] ?? planeLevelImages[0],
-          sampleIndex: Math.min(channel, spp - 1),
+          sampleIndex: Math.min(exposedChannelIndices[channel] ?? channel, spp - 1),
         };
       }
-      const idx = parseDimensionOrderIndices(ome.dimensionOrder, sizeC, sizeZ, sizeT, channel, z, t);
+      const idx = parseDimensionOrderIndices(
+        ome.dimensionOrder,
+        exposedChannelIndices.length,
+        sizeZ,
+        sizeT,
+        channel,
+        z,
+        t
+      );
       return {
         levelImages: planeLevelImages[idx] ?? planeLevelImages[0],
         sampleIndex: 0,
@@ -1262,6 +1381,15 @@ async function openGenericOrAperioTiff(
   let calibrationSource = mppX !== undefined ? 'Aperio ImageDescription' : undefined;
 
   if (mppX === undefined) {
+    const extraMpp = resolveExtraMetadataMpp(entry.extraMetadata);
+    if (extraMpp) {
+      mppX = extraMpp.mppX;
+      mppY = extraMpp.mppY;
+      calibrationSource = extraMpp.calibrationSource;
+    }
+  }
+
+  if (mppX === undefined) {
     const resMpp = await readResolutionMpp(primary.ifd);
     mppX = resMpp.mppX;
     mppY = resMpp.mppY;
@@ -1316,6 +1444,7 @@ export const OmeTiffAdapter: SlideSourceAdapter = {
     if (entry.kind === 'xenium-run') {
       const target = entry.primaryFile ?? entry.files.find((f) => hasAnyExtension(f.name, VISIUM_TIFF_EXTENSIONS));
       if (!target) return false;
+      if (hasAnyExtension(target.name, OPENSLIDE_EXCLUSIVE_EXTENSIONS)) return false;
       if (hasAnyExtension(target.name, VISIUM_TIFF_EXTENSIONS)) return true;
       return isTiffMagic(await readMagicBytes(target, 4));
     }
@@ -1323,6 +1452,7 @@ export const OmeTiffAdapter: SlideSourceAdapter = {
     if (entry.kind === 'visium-run') {
       const target = entry.primaryFile;
       if (!target) return false;
+      if (hasAnyExtension(target.name, OPENSLIDE_EXCLUSIVE_EXTENSIONS)) return false;
       if (hasAnyExtension(target.name, VISIUM_TIFF_EXTENSIONS)) return true;
       return isTiffMagic(await readMagicBytes(target, 4));
     }
@@ -1330,6 +1460,8 @@ export const OmeTiffAdapter: SlideSourceAdapter = {
     if (entry.kind === 'single-slide') {
       const target = entry.primaryFile ?? entry.files[0];
       if (!target) return false;
+      // Never hijack OpenSlide-exclusive clinical scanner formats via TIFF magic-byte fallback.
+      if (hasAnyExtension(target.name, OPENSLIDE_EXCLUSIVE_EXTENSIONS)) return false;
       if (hasAnyExtension(target.name, TIFF_EXTENSIONS)) return true;
       return isTiffMagic(await readMagicBytes(target, 4));
     }

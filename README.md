@@ -24,7 +24,7 @@ SlideDrop runs exclusively inside your browser sandbox:
 | **10x Xenium** | `morphology.ome.tif`, multi-file `morphology_focus/` folder auto-stitching, full Xenium run folders | `OmeTiffAdapter` (lazy pyramidal WebGL2, 16-bit fluorescence, Z-stack scrubber) |
 | **10x Visium / Visium HD** | Run folders containing `scalefactors_json.json` + H&E / CytAssist images | `OmeTiffAdapter` / raster auto-discovery |
 | **Akoya / PerkinElmer QPTIFF** | `.qptiff` (30–100+ high-plex channels) | `OmeTiffAdapter` (lazy per-channel loading; high-plex initial channel cap) |
-| **OME-TIFF / BigTIFF** | `.ome.tif`, `.ome.tiff`, `.tif`, `.tiff`, `.btf` | `OmeTiffAdapter` via `geotiff` + OpenJPEG WASM worker pool (JPEG-2000 compressions `33003`, `33005`, `34712`, plus LZW, Deflate, JPEG, Zstd, WebP, LERC, PackBits) |
+| **OME-TIFF / BigTIFF** | `.ome.tif`, `.ome.tiff`, `.tif`, `.tiff`, `.btf` | `OmeTiffAdapter` via `geotiff` + OpenJPEG WASM worker pool (JPEG-2000 compressions `33003`, `33005`, `34712`, plus LZW, Deflate, JPEG, Zstd via pure-JS `fzstd`, WebP, PackBits) |
 | **OME-Zarr / NGFF** | `.zarr` directories (v0.4, v0.5, `bioformats2raw`) | `OmeZarrAdapter` via `zarrita` + `numcodecs` + `fzstd` with lazy directory-handle store |
 
 ### Clinical WSI & Pathology
@@ -105,9 +105,12 @@ npm run test:real-slides
 | `V` | Pan tool |
 | `D` | Distance ruler tool (click vertices, double-click or `Enter` to finish) |
 | `A` | Area polygon tool (click vertices, double-click or `Enter` to close) |
-| `0` | Fit slide to viewport |
+| `+` / `-` | Zoom in / zoom out |
+| `0` / `F` | Fit slide to viewport |
 | `1` | Zoom to 1:1 native pixel resolution |
 | `R` | Reset rotation to 0° |
+| `M` | Toggle minimap visibility |
+| `I` | Toggle inspector panel |
 | `[` / `]` | Previous / next Z-stack focal plane |
 | `Esc` | Cancel active measurement or close dialog |
 | `?` | Toggle keyboard shortcuts help modal |

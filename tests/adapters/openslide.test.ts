@@ -361,4 +361,73 @@ describe('OpenSlideWasmAdapter', () => {
     }
     await hugeSource.close();
   });
+
+  it('initializes default backend with workerCount=1 and caches fetched openslide.wasm across opens', async () => {
+    vi.resetModules();
+    const initCalls: Array<{ workerCount?: number; wasmBinary?: ArrayBuffer }> = [];
+    const mockNativeSlide = {
+      levelCount: 1,
+      levelDimensions: [{ width: 64, height: 64 }],
+      levelDownsamples: [1],
+      properties: new Map<string, string>([['openslide.vendor', 'hamamatsu']]),
+      associatedImageNames: [] as string[],
+      getAssociatedImageDimensions: vi.fn(async () => ({ width: 0, height: 0 })),
+      readAssociatedImage: vi.fn(async () => ({ width: 0, height: 0, data: new Uint8ClampedArray(0) })),
+      readRegion: vi.fn(async () => ({ width: 64, height: 64, data: new Uint8ClampedArray(64 * 64 * 4) })),
+      close: vi.fn(async () => {}),
+    };
+    const fakeInstance = {
+      open: vi.fn(async () => mockNativeSlide),
+      terminate: vi.fn(),
+    };
+    const initMock = vi.fn(async (opts: { workerCount?: number; wasmBinary?: ArrayBuffer }) => {
+      initCalls.push(opts);
+      return fakeInstance;
+    });
+
+    const wasmBytes = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      arrayBuffer: async () => wasmBytes.slice().buffer,
+    }));
+    const origCoi = Object.getOwnPropertyDescriptor(globalThis, 'crossOriginIsolated');
+    Object.defineProperty(globalThis, 'crossOriginIsolated', { value: true, configurable: true });
+    vi.stubGlobal('fetch', fetchMock);
+    vi.doMock('@computationalpathologygroup/openslide-js', () => ({
+      OpenSlide: { initialize: initMock },
+    }));
+
+    try {
+      const { OpenSlideWasmAdapter: freshAdapter } = await import(
+        '../../src/adapters/openslide/OpenSlideWasmSlideSource'
+      );
+      const vf = makeVirtualFile('cache.ndpi');
+      const entry: DatasetEntry = {
+        id: 'ndpi-cache',
+        label: 'cache.ndpi',
+        kind: 'single-slide',
+        primaryFile: vf,
+        files: [vf],
+        priority: 70,
+      };
+      const s1 = await freshAdapter.open(entry);
+      const s2 = await freshAdapter.open(entry);
+      await s1.close();
+      await s2.close();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(initCalls).toHaveLength(2);
+      expect(initCalls[0].workerCount).toBe(1);
+      expect(initCalls[1].workerCount).toBe(1);
+      expect(initCalls[0].wasmBinary).not.toBe(initCalls[1].wasmBinary);
+      expect(initCalls[0].wasmBinary?.byteLength).toBe(wasmBytes.byteLength);
+      expect(initCalls[1].wasmBinary?.byteLength).toBe(wasmBytes.byteLength);
+    } finally {
+      vi.doUnmock('@computationalpathologygroup/openslide-js');
+      vi.unstubAllGlobals();
+      if (origCoi) Object.defineProperty(globalThis, 'crossOriginIsolated', origCoi);
+      else delete (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated;
+    }
+  });
 });

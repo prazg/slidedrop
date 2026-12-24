@@ -4,6 +4,7 @@ import {
   computePolylineMicrons,
 } from '../../src/ui/MeasurementOverlay';
 import { formatScaleBar } from '../../src/ui/ScaleBar';
+import { deduplicateMeasurementPoints } from '../../src/ui/ViewportCanvas';
 
 describe('measurement math', () => {
   it('computes calibrated polyline distance in µm (3-4-5 triangle at 0.25 µm/px -> 125 µm)', () => {
@@ -178,5 +179,47 @@ describe('measurement math', () => {
     expect(uncal.widthPx).toBeGreaterThanOrEqual(60);
     expect(uncal.widthPx).toBeLessThanOrEqual(180);
     expect(uncal.label).toMatch(/px$/);
+  });
+
+  it('deduplicates trailing double-click vertices within <1e-3 slide px or <2 screen px', () => {
+    // Clicking P1 then double-clicking P2 in Area mode produces [P1, P2, P2] -> [P1, P2] (len 2 < 3)
+    const doubleClicked = deduplicateMeasurementPoints(
+      [
+        { x: 100, y: 100 },
+        { x: 200, y: 150 },
+        { x: 200, y: 150 },
+      ],
+      1
+    );
+    expect(doubleClicked).toEqual([
+      { x: 100, y: 100 },
+      { x: 200, y: 150 },
+    ]);
+
+    // Sub-threshold slide distance (<1e-3 px even at huge zoom) collapses
+    const subSlide = deduplicateMeasurementPoints(
+      [
+        { x: 10, y: 10 },
+        { x: 10.0004, y: 10.0004 },
+      ],
+      10000
+    );
+    expect(subSlide).toHaveLength(1);
+
+    // Sub-threshold screen distance (<2 px at low zoom) collapses
+    const subScreen = deduplicateMeasurementPoints(
+      [
+        { x: 0, y: 0 },
+        { x: 10, y: 0 }, // 1.0 screen px at zoom 0.1
+        { x: 100, y: 0 }, // 9.0 screen px from P1 at zoom 0.1
+        { x: 100, y: 100 },
+      ],
+      0.1
+    );
+    expect(subScreen).toEqual([
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 100 },
+    ]);
   });
 });

@@ -37,6 +37,7 @@ export function App() {
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
+  const [minimapVisible, setMinimapVisible] = useState(true);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
 
@@ -154,8 +155,13 @@ export function App() {
       setIsDraggingOver(false);
 
       void (async () => {
-        const ingested = await ingestDataTransfer(e.dataTransfer!);
-        await store.ingestFilesAndDirs(ingested.files, ingested.directories, true);
+        try {
+          const ingested = await ingestDataTransfer(e.dataTransfer!);
+          await store.ingestFilesAndDirs(ingested.files, ingested.directories, true);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          store.setErrorMessage(msg || 'Failed to read dropped files or folder.');
+        }
       })();
     };
 
@@ -169,7 +175,7 @@ export function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [store.ingestFilesAndDirs]);
+  }, [store.ingestFilesAndDirs, store.setErrorMessage]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -207,6 +213,17 @@ export function App() {
 
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        viewportRef.current?.zoomIn();
+        return;
+      }
+      if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        viewportRef.current?.zoomOut();
+        return;
+      }
+
       const lower = e.key.toLowerCase();
       if (lower === 'v') {
         store.setTool('pan');
@@ -214,12 +231,16 @@ export function App() {
         store.setTool('distance');
       } else if (lower === 'a') {
         store.setTool('area');
-      } else if (e.key === '0') {
+      } else if (e.key === '0' || lower === 'f') {
         viewportRef.current?.fitToSlide();
       } else if (e.key === '1') {
         viewportRef.current?.zoomOneToOne();
       } else if (lower === 'r') {
         viewportRef.current?.resetRotation();
+      } else if (lower === 'm') {
+        setMinimapVisible((v) => !v);
+      } else if (lower === 'i') {
+        setInspectorOpen((v) => !v);
       } else if (e.key === '[' && store.source.metadata.sizeZ > 1) {
         store.setZIndex(store.zIndex - 1);
       } else if (e.key === ']' && store.source.metadata.sizeZ > 1) {
@@ -352,6 +373,7 @@ export function App() {
             tool={store.tool}
             measurements={store.measurements}
             cursorSlidePos={store.cursorSlidePos}
+            minimapVisible={minimapVisible}
             onZChange={store.setZIndex}
             onAddMeasurement={store.addMeasurement}
             onRemoveMeasurement={store.removeMeasurement}

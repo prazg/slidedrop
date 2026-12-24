@@ -3,12 +3,19 @@ import {
   MAX_FLAT_TIFF_DIM,
   OmeTiffAdapter,
 } from '../../src/adapters/ome-tiff/OmeTiffSlideSource';
-import { getDecoder } from 'geotiff';
+import { Pool, getDecoder } from 'geotiff';
 import {
   JP2K_TIFF_COMPRESSIONS,
+  ZSTD_TIFF_COMPRESSION,
   registerOpenJpegDecoders,
 } from '../../src/adapters/ome-tiff/openjpegDecoder';
+import {
+  createOpenSlideWasmAdapter,
+  type OpenSlideBackend,
+  type OpenSlideHandle,
+} from '../../src/adapters/openslide/OpenSlideWasmSlideSource';
 import { SlideLoadError } from '../../src/core/errors';
+import { SlideSourceRegistry } from '../../src/core/registry';
 import type { DatasetEntry, VirtualFile } from '../../src/core/types';
 import { createVirtualFile } from '../../src/core/vfs';
 import {
@@ -185,6 +192,48 @@ describe('openjpegDecoder', () => {
       }
     }
   });
+
+  it('registers CSP-safe pure-JS fzstd decoder for compression 50000 (bypasses Pool worker) and decodes a Zstd frame', async () => {
+    registerOpenJpegDecoders('./');
+    expect(ZSTD_TIFF_COMPRESSION).toBe(50000);
+
+    // Valid RFC 8878 Zstd frame containing a single raw (uncompressed) block: [10, 20, 30, 40, 50]
+    const payload = new Uint8Array([10, 20, 30, 40, 50]);
+    const blockHeader = (payload.length << 3) | 1; // last_block=1, block_type=0 (raw)
+    const frame = new Uint8Array(4 + 1 + 1 + 3 + payload.length);
+    frame.set([0x28, 0xb5, 0x2f, 0xfd], 0); // Zstd magic
+    frame[4] = 0x20; // Single_Segment_Flag=1, 1-byte FCS
+    frame[5] = payload.length;
+    frame[6] = blockHeader & 0xff;
+    frame[7] = (blockHeader >> 8) & 0xff;
+    frame[8] = (blockHeader >> 16) & 0xff;
+    frame.set(payload, 9);
+
+    const decoderParams = {
+      tileWidth: payload.length,
+      tileHeight: 1,
+      predictor: 1,
+      bitsPerSample: 8,
+      planarConfiguration: 1,
+    };
+
+    const decoder = await getDecoder(50000, decoderParams);
+    const decoded = await decoder.decodeBlock(frame.buffer);
+    expect(new Uint8Array(decoded)).toEqual(payload);
+
+    // Verify Pool skips its built-in worker (which would use zstddec data: URL WASM)
+    const workerPostSpy = vi.fn();
+    const pool = new Pool(1, () => ({
+      addEventListener: vi.fn(),
+      postMessage: workerPostSpy,
+      terminate: vi.fn(),
+    }) as unknown as Worker);
+    const bound = pool.bindParameters(50000, decoderParams);
+    const pooledDecoded = await bound.decode(frame.slice().buffer);
+    expect(new Uint8Array(pooledDecoded)).toEqual(payload);
+    expect(workerPostSpy).not.toHaveBeenCalled();
+    await pool.destroy();
+  });
 });
 
 describe('OmeTiffAdapter.canOpen', () => {
@@ -209,6 +258,44 @@ describe('OmeTiffAdapter.canOpen', () => {
       priority: 80,
     };
     expect(await OmeTiffAdapter.canOpen(visiumTif)).toBe(true);
+  });
+
+  it('routes TIFF-magic .ndpi, .scn, and .bif cleanly to OpenSlideWasmAdapter instead of hijacking them', async () => {
+    const tiffMagic = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]);
+    const mockHandle: OpenSlideHandle = {
+      getLevelCount: async () => 1,
+      getLevelDimensions: async () => [256, 256],
+      getLevelDownsample: async () => 1,
+      getPropertyNames: async () => ['openslide.vendor'],
+      getPropertyValue: async () => 'hamamatsu',
+      getAssociatedImageNames: async () => [],
+      readAssociatedImage: async () => null,
+      readRegion: async (_x, _y, _l, w, h) => new Uint8ClampedArray(w * h * 4),
+      close: async () => {},
+    };
+    const backend: OpenSlideBackend = {
+      openFiles: vi.fn(async () => mockHandle),
+      dispose: vi.fn(async () => {}),
+    };
+
+    const registryNoCoi = new SlideSourceRegistry();
+    registryNoCoi.register(OmeTiffAdapter);
+    registryNoCoi.register(createOpenSlideWasmAdapter(async () => backend, () => false));
+
+    const registryWithCoi = new SlideSourceRegistry();
+    registryWithCoi.register(OmeTiffAdapter);
+    registryWithCoi.register(createOpenSlideWasmAdapter(async () => backend, () => true));
+
+    for (const fileName of ['scan.ndpi', 'leica.scn', 'ventana.bif', 'case.mrxs', 'a.vms', 'b.vmu']) {
+      const entry = makeSingleEntry(fileName, makeLazyVirtualFile(fileName, tiffMagic).vf);
+      expect(await OmeTiffAdapter.canOpen(entry)).toBe(false);
+      await expect(registryNoCoi.open(entry)).rejects.toMatchObject({
+        code: 'COI_REQUIRED_FOR_OPENSLIDE',
+      });
+      const opened = await registryWithCoi.open(entry);
+      expect(opened.engine).toBe('openslide-wasm');
+      await opened.close();
+    }
   });
 });
 
@@ -530,6 +617,25 @@ describe('Review Focus #4: Partial multi-file Xenium morphology_focus stitching'
     expect(primaryVf.arrayBufferSpy).not.toHaveBeenCalled();
 
     await source.close();
+  });
+
+  it('does not alias channel 0 across all SizeC when dropping a single Xenium morphology_focus_0000.ome.tif', async () => {
+    const { file0000 } = createXeniumMorphologyFocusFiles(true);
+    const vf0 = makeLazyVirtualFile('morphology_focus_0000.ome.tif', file0000);
+    const source = await OmeTiffAdapter.open(
+      makeSingleEntry('morphology_focus_0000.ome.tif', vf0.vf)
+    );
+
+    expect(source.metadata.channels).toHaveLength(1);
+    expect(source.metadata.channels[0].name).toBe('DAPI');
+    expect(source.metadata.properties.missingFiles).toBe(
+      'morphology_focus_0001.ome.tif, morphology_focus_0002.ome.tif, morphology_focus_0003.ome.tif'
+    );
+
+    await source.close();
+    await expect(source.sampleChannelHistogram!(0, 0)).rejects.toMatchObject({
+      code: 'ABORTED',
+    });
   });
 });
 

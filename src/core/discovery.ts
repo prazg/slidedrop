@@ -167,26 +167,73 @@ function extractXeniumMetadata(json: Record<string, unknown> | null): Record<str
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function extractVisiumMetadata(json: Record<string, unknown> | null): Record<string, string> | undefined {
+function toPositiveNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim().length > 0) {
+    const parsed = Number.parseFloat(value);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed;
+    }
+  }
+  return undefined;
+}
+
+interface VisiumScaleInfo {
+  baseMetadata: Record<string, string>;
+  fullResMpp?: number;
+  hiresScale?: number;
+  lowresScale?: number;
+}
+
+function extractVisiumMetadata(json: Record<string, unknown> | null): VisiumScaleInfo | undefined {
   if (!json) return undefined;
   const keys = [
+    'microns_per_pixel',
+    'bin_size_um',
     'tissue_hires_scalef',
     'tissue_lowres_scalef',
     'spot_diameter_fullres',
     'fiducial_diameter_fullres',
   ] as const;
-  const out: Record<string, string> = {};
+  const baseMetadata: Record<string, string> = {};
   for (const key of keys) {
     const val = toMetaString(json[key]);
-    if (val !== undefined) out[key] = val;
+    if (val !== undefined) baseMetadata[key] = val;
   }
-  return Object.keys(out).length > 0 ? out : undefined;
+
+  const micronsPerPixel = toPositiveNumber(json.microns_per_pixel);
+  const binSizeUm = toPositiveNumber(json.bin_size_um);
+  const spotDiameterFullres = toPositiveNumber(json.spot_diameter_fullres);
+  const hiresScale = toPositiveNumber(json.tissue_hires_scalef);
+  const lowresScale = toPositiveNumber(json.tissue_lowres_scalef);
+
+  let fullResMpp: number | undefined;
+  if (micronsPerPixel !== undefined) {
+    fullResMpp = micronsPerPixel;
+  } else if (spotDiameterFullres !== undefined && binSizeUm === undefined) {
+    // Standard Visium capture spot diameter is 55 µm.
+    fullResMpp = 55 / spotDiameterFullres;
+  }
+
+  if (Object.keys(baseMetadata).length === 0 && fullResMpp === undefined) {
+    return undefined;
+  }
+  return { baseMetadata, fullResMpp, hiresScale, lowresScale };
 }
 
 interface FocusFileEntry {
   file: VirtualFile;
   index: number;
   width: number;
+}
+
+const MAX_LISTED_MISSING_FOCUS = 20;
+
+function formatMissingRange(start: number, end: number, padWidth: number): string {
+  const fmt = (n: number) => String(n).padStart(padWidth, '0');
+  return start === end ? fmt(start) : `${fmt(start)}–${fmt(end)}`;
 }
 
 function sortAndCheckFocusFiles(
@@ -198,20 +245,45 @@ function sortAndCheckFocusFiles(
     (a, b) => a.index - b.index || compareStrings(a.file.name, b.file.name)
   );
   const padWidth = Math.max(4, ...sorted.map((e) => e.width));
-  const present = new Set(sorted.map((e) => e.index));
-  const minIdx = sorted[0].index;
-  const maxIdx = sorted[sorted.length - 1].index;
-  const missing: string[] = [];
+  const missingParts: string[] = [];
+  let missingCount = 0;
 
-  for (let i = minIdx + 1; i < maxIdx; i++) {
-    if (!present.has(i)) {
-      missing.push(String(i).padStart(padWidth, '0'));
+  const pushGap = (gapStart: number, gapEnd: number) => {
+    if (gapEnd < gapStart) return;
+    const size = gapEnd - gapStart + 1;
+    missingCount += size;
+    if (missingParts.length >= MAX_LISTED_MISSING_FOCUS) return;
+
+    if (size <= 4 && missingParts.length + size <= MAX_LISTED_MISSING_FOCUS) {
+      for (let i = gapStart; i <= gapEnd; i++) {
+        missingParts.push(String(i).padStart(padWidth, '0'));
+      }
+    } else {
+      missingParts.push(formatMissingRange(gapStart, gapEnd, padWidth));
+    }
+  };
+
+  const minIdx = sorted[0].index;
+  if (minIdx > 0) {
+    pushGap(0, minIdx - 1);
+  }
+
+  for (let k = 0; k < sorted.length - 1; k++) {
+    const cur = sorted[k].index;
+    const next = sorted[k + 1].index;
+    if (next > cur + 1) {
+      pushGap(cur + 1, next - 1);
     }
   }
 
-  if (missing.length > 0) {
+  if (missingCount > 0) {
+    const suffix =
+      missingCount > missingParts.length && missingParts.length >= MAX_LISTED_MISSING_FOCUS
+        ? `, … (${missingCount.toLocaleString('en-US')} total missing)`
+        : '';
+    const leadingNote = minIdx > 0 ? ' (missing leading 0000)' : '';
     warnings.push(
-      `morphology_focus/ in "${contextLabel}" is missing focus index(es): ${missing.join(', ')}. Proceeding with ${sorted.length} present file(s) in sorted order.`
+      `morphology_focus/ in "${contextLabel}" is missing focus index(es)${leadingNote}: ${missingParts.join(', ')}${suffix}. Proceeding with ${sorted.length} present file(s) in sorted order.`
     );
   }
 
@@ -548,7 +620,7 @@ export async function discoverDatasets(input: {
   }
 
   for (const run of visiumRuns.values()) {
-    const extraMetadata = run.scaleFile
+    const scaleInfo = run.scaleFile
       ? extractVisiumMetadata(await readSmallJson(run.scaleFile))
       : undefined;
     const group = getBaseName(run.rootDir) || 'Visium Run';
@@ -563,15 +635,32 @@ export async function discoverDatasets(input: {
         const ext = getLowerExtension(lower);
 
         let priority: number | undefined;
+        let entryMpp: number | undefined;
         if (lower === 'tissue_hires_image.png') {
           priority = 70;
+          if (scaleInfo?.fullResMpp !== undefined && scaleInfo.hiresScale !== undefined) {
+            entryMpp = scaleInfo.fullResMpp / scaleInfo.hiresScale;
+          }
         } else if (lower === 'tissue_lowres_image.png') {
           priority = 60;
+          if (scaleInfo?.fullResMpp !== undefined && scaleInfo.lowresScale !== undefined) {
+            entryMpp = scaleInfo.fullResMpp / scaleInfo.lowresScale;
+          }
         } else if (VISIUM_FULLRES_EXTENSIONS.has(ext)) {
           priority = 85;
+          entryMpp = scaleInfo?.fullResMpp;
         }
 
         if (priority !== undefined) {
+          let extraMetadata: Record<string, string> | undefined;
+          if (scaleInfo) {
+            extraMetadata = { ...scaleInfo.baseMetadata };
+            if (entryMpp !== undefined && Number.isFinite(entryMpp) && entryMpp > 0) {
+              extraMetadata.mppX = String(entryMpp);
+              extraMetadata.mppY = String(entryMpp);
+              extraMetadata.calibrationSource = 'Visium scalefactors';
+            }
+          }
           consumed.add(f.path);
           datasets.push({
             id: makeDatasetId('visium-run', f.path, seenIds),
@@ -580,7 +669,7 @@ export async function discoverDatasets(input: {
             group,
             primaryFile: f,
             files: [f],
-            extraMetadata: extraMetadata ? { ...extraMetadata } : undefined,
+            extraMetadata,
             priority,
           });
         }
