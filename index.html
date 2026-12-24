@@ -7,9 +7,12 @@
       content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0B0E14" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/svg+xml" href="./icons/icon.svg" />
     <title>SlideDrop — Local Pathology &amp; Spatial Viewer</title>
   </head>
-  <body class="bg-neutral-950 text-neutral-100 antialiased overflow-hidden">
+  <body class="bg-[#0B0E14] text-slate-100 antialiased overflow-hidden">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
