@@ -6,6 +6,8 @@ import { createOmeTiffUint16 } from '../tests/helpers/tiffBuilder';
 const APP_ORIGIN = 'http://127.0.0.1:4173';
 const DIST_INDEX_PATH = path.resolve('dist', 'index.html');
 const KASPERSKY_ORIGIN = 'http://gc.kis.v2.scr.kaspersky-labs.com';
+const EXPECTED_CSP =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';";
 const SCREENSHOT_DIR = path.resolve(
   '.superpowers',
   'sdd',
@@ -115,6 +117,22 @@ function attachNetworkAndErrorGuards(page: Page) {
   return { externalRequests, hostProxyRequests, consoleErrors, pageErrors };
 }
 
+function normalizeLocalKasperskyCsp(csp: string): string {
+  if (process.env.CI) return csp;
+  const avOrigin = '(?:https?|wss?)://gc\\.kis\\.v2\\.scr\\.kaspersky-labs\\.com';
+  return csp
+    .replace(
+      new RegExp(
+        `\\s*;?\\s*(?:child-src|frame-src)\\s+${avOrigin}(?:\\s+${avOrigin})*\\s+'self'\\s*;`,
+        'g'
+      ),
+      ';'
+    )
+    .replace(new RegExp(`${avOrigin}\\s+`, 'g'), '')
+    .replace(/;+/g, ';')
+    .trim();
+}
+
 test.describe('SlideDrop live Chromium E2E', () => {
   test('1. zero external network traffic, strict CSP, COI enabled, and clean console', async ({
     page,
@@ -126,23 +144,26 @@ test.describe('SlideDrop live Chromium E2E', () => {
     await expect(page.getByTestId('demo-he-btn')).toBeVisible();
     await expect(page.getByTestId('privacy-pill')).toContainText('Local Only');
 
-    // Verify shipped dist/index.html artifact carries the unmodified strict CSP.
+    // Verify shipped dist/index.html artifact carries the exact unmodified strict CSP.
     const distHtml = readFileSync(DIST_INDEX_PATH, 'utf8');
-    expect(distHtml).toContain("default-src 'self'");
-    expect(distHtml).toContain("connect-src 'self'");
+    const cspMetaMatch = distHtml.match(
+      /<meta\b[^>]*http-equiv=["']Content-Security-Policy["'][^>]*>/i
+    );
+    expect(cspMetaMatch, 'Missing CSP meta tag in dist/index.html').not.toBeNull();
+    const cspContentMatch =
+      cspMetaMatch![0].match(/\bcontent="([^"]*)"/i) ??
+      cspMetaMatch![0].match(/\bcontent='([^']*)'/i);
+    expect(
+      cspContentMatch,
+      'Missing content attribute on CSP meta tag in dist/index.html'
+    ).not.toBeNull();
+    expect(cspContentMatch![1]).toBe(EXPECTED_CSP);
 
     const csp = await page
       .locator('meta[http-equiv="Content-Security-Policy"]')
       .getAttribute('content');
     expect(csp).toBeTruthy();
-    const normalizedCsp = process.env.CI
-      ? csp!
-      : csp!.replace(
-          /(?:https?|wss?):\/\/gc\.kis\.v2\.scr\.kaspersky-labs\.com\s+/g,
-          ''
-        );
-    expect(normalizedCsp).toContain("connect-src 'self'");
-    expect(normalizedCsp).toContain("default-src 'self'");
+    expect(normalizeLocalKasperskyCsp(csp!)).toBe(EXPECTED_CSP);
 
     const crossOriginIsolated = await page.evaluate(
       () => window.crossOriginIsolated === true
