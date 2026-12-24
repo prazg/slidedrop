@@ -8,6 +8,7 @@ import {
   createVirtualDirectoryFromFiles,
   createVirtualDirectoryFromHandle,
   createVirtualFile,
+  ingestDataTransfer,
   ingestFileList,
   normalizePath,
   readMagicBytes,
@@ -198,6 +199,107 @@ describe('ingestFileList', () => {
     expect(result[0].name).toBe('morphology.ome.tif');
     expect(result[1].path).toBe('slide.svs');
     expect(result[1].name).toBe('slide.svs');
+  });
+});
+
+describe('ingestDataTransfer', () => {
+  it('falls back to synchronously snapshotted webkitGetAsEntry when getAsFileSystemHandle resolves null and DataTransfer neuters', async () => {
+    const { file } = makeMockFile('fallback.ome.tif', new Uint8Array([1, 2, 3, 4]));
+    let neutered = false;
+
+    const entry = {
+      isFile: true,
+      isDirectory: false,
+      name: 'fallback.ome.tif',
+      file: (success: (f: File) => void) => success(file),
+    };
+
+    const item = {
+      kind: 'file',
+      getAsFileSystemHandle: vi.fn(async () => null),
+      webkitGetAsEntry: vi.fn(() => (neutered ? null : entry)),
+    };
+
+    const dt = {
+      get items() {
+        return neutered ? [] : [item];
+      },
+      get files() {
+        return neutered ? [] : [file];
+      },
+    } as unknown as DataTransfer;
+
+    queueMicrotask(() => {
+      neutered = true;
+    });
+
+    const result = await ingestDataTransfer(dt);
+    expect(result.directories).toHaveLength(0);
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0].name).toBe('fallback.ome.tif');
+    expect(result.files[0].path).toBe('fallback.ome.tif');
+    expect(new Uint8Array(await result.files[0].slice(0, 4))).toEqual(new Uint8Array([1, 2, 3, 4]));
+  });
+
+  it('falls back to synchronously snapshotted dataTransfer.files when getAsFileSystemHandle rejects and DataTransfer neuters', async () => {
+    const { file } = makeMockFile('snapshot.svs', new Uint8Array([9, 8, 7]));
+    let neutered = false;
+
+    const item = {
+      kind: 'file',
+      getAsFileSystemHandle: vi.fn(async () => {
+        throw new Error('handle unavailable');
+      }),
+    };
+
+    const dt = {
+      get items() {
+        return neutered ? [] : [item];
+      },
+      get files() {
+        return neutered ? [] : [file];
+      },
+    } as unknown as DataTransfer;
+
+    queueMicrotask(() => {
+      neutered = true;
+    });
+
+    const result = await ingestDataTransfer(dt);
+    expect(result.directories).toHaveLength(0);
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0].name).toBe('snapshot.svs');
+    expect(new Uint8Array(await result.files[0].slice(0, 3))).toEqual(new Uint8Array([9, 8, 7]));
+  });
+
+  it('skips rejected getAsFileSystemHandle items and returns fulfilled handles', async () => {
+    const { file } = makeMockFile('ok.ome.tif', new Uint8Array([5, 6]));
+    const goodHandle = {
+      kind: 'file',
+      name: 'ok.ome.tif',
+      getFile: vi.fn(async () => file),
+    } as unknown as FileSystemFileHandle;
+
+    const badItem = {
+      kind: 'file',
+      getAsFileSystemHandle: vi.fn(async () => {
+        throw new Error('permission denied');
+      }),
+    };
+    const goodItem = {
+      kind: 'file',
+      getAsFileSystemHandle: vi.fn(async () => goodHandle),
+    };
+
+    const dt = {
+      items: [badItem, goodItem],
+      files: [],
+    } as unknown as DataTransfer;
+
+    const result = await ingestDataTransfer(dt);
+    expect(result.directories).toHaveLength(0);
+    expect(result.files).toHaveLength(1);
+    expect(result.files[0].name).toBe('ok.ome.tif');
   });
 });
 

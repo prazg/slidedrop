@@ -244,80 +244,71 @@ export async function ingestDataTransfer(
   dataTransfer: DataTransfer
 ): Promise<{ files: VirtualFile[]; directories: VirtualDirectory[] }> {
   const items = dataTransfer.items ? Array.from(dataTransfer.items) : [];
+  // Synchronously snapshot all fallback sources before the first await because
+  // browsers neuter DataTransfer.items and DataTransfer.files after the drop turn.
+  const fallbackFiles = dataTransfer.files ? Array.from(dataTransfer.files) : [];
+  const webkitEntries: WebkitFileSystemEntry[] = [];
+  const handlePromises: Array<Promise<FileSystemHandle | null>> = [];
 
-  const supportsHandles =
-    items.length > 0 &&
-    items.some((item) => typeof (item as DataTransferItemWithHandle).getAsFileSystemHandle === 'function');
+  for (const item of items) {
+    if (item.kind !== 'file') continue;
 
-  if (supportsHandles) {
-    // Call getAsFileSystemHandle() synchronously before any await so DataTransfer stays live.
-    const handlePromises: Array<Promise<FileSystemHandle | null>> = [];
-    for (const item of items) {
-      if (item.kind !== 'file') continue;
-      const fn = (item as DataTransferItemWithHandle).getAsFileSystemHandle;
-      if (typeof fn === 'function') {
-        handlePromises.push(fn.call(item));
-      }
+    if (typeof item.webkitGetAsEntry === 'function') {
+      const entry = item.webkitGetAsEntry() as unknown as WebkitFileSystemEntry | null;
+      if (entry) webkitEntries.push(entry);
     }
 
-    if (handlePromises.length > 0) {
-      const handles = await Promise.all(handlePromises);
-      const files: VirtualFile[] = [];
-      const directories: VirtualDirectory[] = [];
-
-      for (const handle of handles) {
-        if (!handle) continue;
-        if (handle.kind === 'file') {
-          files.push(
-            await createVirtualFileFromHandle(handle as FileSystemFileHandle, handle.name)
-          );
-        } else if (handle.kind === 'directory') {
-          directories.push(
-            createVirtualDirectoryFromHandle(handle as FileSystemDirectoryHandle, handle.name)
-          );
-        }
-      }
-
-      if (files.length > 0 || directories.length > 0) {
-        return { files, directories };
-      }
+    const getHandle = (item as DataTransferItemWithHandle).getAsFileSystemHandle;
+    if (typeof getHandle === 'function') {
+      handlePromises.push(getHandle.call(item));
     }
   }
 
-  const supportsWebkitEntry =
-    items.length > 0 &&
-    items.some((item) => typeof item.webkitGetAsEntry === 'function');
+  if (handlePromises.length > 0) {
+    const settledHandles = await Promise.allSettled(handlePromises);
+    const files: VirtualFile[] = [];
+    const directories: VirtualDirectory[] = [];
 
-  if (supportsWebkitEntry) {
-    // Capture entries synchronously before awaiting traversal.
-    const entries: WebkitFileSystemEntry[] = [];
-    for (const item of items) {
-      if (item.kind !== 'file') continue;
-      const entry = item.webkitGetAsEntry?.() as unknown as WebkitFileSystemEntry | null;
-      if (entry) entries.push(entry);
+    for (const settled of settledHandles) {
+      if (settled.status !== 'fulfilled' || !settled.value) continue;
+      const handle = settled.value;
+      if (handle.kind === 'file') {
+        files.push(
+          await createVirtualFileFromHandle(handle as FileSystemFileHandle, handle.name)
+        );
+      } else if (handle.kind === 'directory') {
+        directories.push(
+          createVirtualDirectoryFromHandle(handle as FileSystemDirectoryHandle, handle.name)
+        );
+      }
     }
 
-    if (entries.length > 0) {
-      const files: VirtualFile[] = [];
-      const directories: VirtualDirectory[] = [];
-
-      for (const entry of entries) {
-        if (entry.isFile) {
-          const file = await readEntryAsFile(entry as WebkitFileSystemFileEntry);
-          files.push(createVirtualFile(file, entry.name));
-        } else if (entry.isDirectory) {
-          const dirFiles: VirtualFile[] = [];
-          await traverseWebkitEntry(entry, '', dirFiles);
-          directories.push(createVirtualDirectoryFromFiles(entry.name, dirFiles));
-        }
-      }
-
+    if (files.length > 0 || directories.length > 0) {
       return { files, directories };
     }
   }
 
-  const files = dataTransfer.files ? ingestFileList(dataTransfer.files) : [];
-  return { files, directories: [] };
+  if (webkitEntries.length > 0) {
+    const files: VirtualFile[] = [];
+    const directories: VirtualDirectory[] = [];
+
+    for (const entry of webkitEntries) {
+      if (entry.isFile) {
+        const file = await readEntryAsFile(entry as WebkitFileSystemFileEntry);
+        files.push(createVirtualFile(file, entry.name));
+      } else if (entry.isDirectory) {
+        const dirFiles: VirtualFile[] = [];
+        await traverseWebkitEntry(entry, '', dirFiles);
+        directories.push(createVirtualDirectoryFromFiles(entry.name, dirFiles));
+      }
+    }
+
+    if (files.length > 0 || directories.length > 0) {
+      return { files, directories };
+    }
+  }
+
+  return { files: ingestFileList(fallbackFiles), directories: [] };
 }
 
 /**
