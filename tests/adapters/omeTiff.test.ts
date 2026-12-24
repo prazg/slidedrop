@@ -1,0 +1,308 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_FLAT_TIFF_DIM,
+  OmeTiffAdapter,
+} from '../../src/adapters/ome-tiff/OmeTiffSlideSource';
+import {
+  JP2K_TIFF_COMPRESSIONS,
+  registerOpenJpegDecoders,
+} from '../../src/adapters/ome-tiff/openjpegDecoder';
+import { SlideLoadError } from '../../src/core/errors';
+import type { DatasetEntry, VirtualFile } from '../../src/core/types';
+import { createVirtualFile } from '../../src/core/vfs';
+import {
+  createAkoyaQptiff,
+  createFlatHugeTiffHeader,
+  createOmeTiffUint16,
+  createTiledRgbPyramidalTiff,
+  createXeniumMorphologyFocusFiles,
+} from '../helpers/tiffBuilder';
+
+function makeLazyVirtualFile(
+  name: string,
+  bytes: Uint8Array<ArrayBuffer>,
+  relPath?: string
+): { vf: VirtualFile; arrayBufferSpy: ReturnType<typeof vi.fn> } {
+  const file = new File([bytes], name, { type: 'image/tiff' });
+  const arrayBufferSpy = vi.fn(async () => {
+    throw new Error('file.arrayBuffer() must NEVER be called for TIFF streaming');
+  });
+  Object.defineProperty(file, 'arrayBuffer', {
+    value: arrayBufferSpy,
+    configurable: true,
+  });
+  const vf = createVirtualFile(file, relPath ?? name);
+  return { vf, arrayBufferSpy };
+}
+
+function makeSingleEntry(name: string, vf: VirtualFile): DatasetEntry {
+  return {
+    id: `entry-${name}`,
+    label: name,
+    kind: 'single-slide',
+    primaryFile: vf,
+    files: [vf],
+    priority: 80,
+  };
+}
+
+describe('openjpegDecoder', () => {
+  it('exposes JP2K compression codes and registers safely in Node/jsdom without Worker', () => {
+    expect(JP2K_TIFF_COMPRESSIONS).toEqual([33003, 33005, 34712]);
+    expect(() => registerOpenJpegDecoders('./')).not.toThrow();
+  });
+});
+
+describe('OmeTiffAdapter.canOpen', () => {
+  it('matches TIFF extensions, xenium-morphology-focus, and TIFF/BigTIFF magic bytes', async () => {
+    const tiffMagic = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00]);
+    const bigTiffMagic = new Uint8Array([0x4d, 0x4d, 0x00, 0x2b, 0x00, 0x08, 0x00, 0x00]);
+    const pngMagic = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('a.svs', makeLazyVirtualFile('a.svs', pngMagic).vf))).toBe(true);
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('a.qptiff', makeLazyVirtualFile('a.qptiff', pngMagic).vf))).toBe(true);
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('a.ome.tif', makeLazyVirtualFile('a.ome.tif', pngMagic).vf))).toBe(true);
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('noext', makeLazyVirtualFile('noext', tiffMagic).vf))).toBe(true);
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('noext2', makeLazyVirtualFile('noext2', bigTiffMagic).vf))).toBe(true);
+    expect(await OmeTiffAdapter.canOpen(makeSingleEntry('image.png', makeLazyVirtualFile('image.png', pngMagic).vf))).toBe(false);
+
+    const visiumTif = {
+      id: 'vis',
+      label: 'visium',
+      kind: 'visium-run' as const,
+      primaryFile: makeLazyVirtualFile('tissue_hires.tif', tiffMagic).vf,
+      files: [],
+      priority: 80,
+    };
+    expect(await OmeTiffAdapter.canOpen(visiumTif)).toBe(true);
+  });
+});
+
+describe('Review Focus #1: Flat huge untiled TIFF guard', () => {
+  it('immediately rejects a 10,000x10,000 single-strip flat TIFF with FLAT_TIFF_TOO_LARGE and vips hint', async () => {
+    expect(MAX_FLAT_TIFF_DIM).toBe(8192);
+    const flatBytes = createFlatHugeTiffHeader(10000, 10000);
+    const { vf, arrayBufferSpy } = makeLazyVirtualFile('huge_flat.tif', flatBytes);
+
+    let caught: unknown;
+    try {
+      await OmeTiffAdapter.open(makeSingleEntry('huge_flat.tif', vf));
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SlideLoadError);
+    const slideErr = caught as SlideLoadError;
+    expect(slideErr.code).toBe('FLAT_TIFF_TOO_LARGE');
+    expect(slideErr.hint).toContain('vips tiffsave input.tif output.ome.tif --tile --pyramid --compression deflate');
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('Tiled pyramidal RGB Aperio .svs', () => {
+  it('parses MPP, pyramid levels, associated macro/label images, and decodes RGB tiles lazily', async () => {
+    const svsBytes = createTiledRgbPyramidalTiff({
+      width: 128,
+      height: 128,
+      tileSize: 64,
+      levels: 3,
+      includeMacroAndLabel: true,
+    });
+    const { vf, arrayBufferSpy } = makeLazyVirtualFile('biopsy.svs', svsBytes);
+    const source = await OmeTiffAdapter.open(makeSingleEntry('biopsy.svs', vf));
+
+    expect(source.engine).toBe('ome-tiff');
+    expect(source.metadata.renderMode).toBe('brightfield');
+    expect(source.metadata.width).toBe(128);
+    expect(source.metadata.height).toBe(128);
+    expect(source.metadata.mppX).toBeCloseTo(0.2525);
+    expect(source.metadata.levels).toHaveLength(3);
+    expect(source.metadata.levels[0]).toMatchObject({ width: 128, height: 128, cols: 2, rows: 2 });
+    expect(source.metadata.levels[2]).toMatchObject({ width: 32, height: 32, cols: 1, rows: 1 });
+    expect(source.metadata.associatedImages.map((a) => a.name).sort()).toEqual(['label', 'macro']);
+
+    const tile = await source.getTile({ level: 0, col: 1, row: 0 });
+    expect(tile.width).toBe(64);
+    expect(tile.height).toBe(64);
+    expect(tile.channels).toBe(3);
+    expect(tile.dtype).toBe('uint8');
+    const data = tile.data as Uint8Array;
+    // Pixel (0, 0) of col=1 tile is x=64, y=0 -> R=128, G=0, B=120
+    expect(data[0]).toBe(128);
+    expect(data[1]).toBe(0);
+    expect(data[2]).toBe(120);
+
+    const thumb = await source.getThumbnail(64);
+    expect(thumb).not.toBeNull();
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    await source.close();
+  });
+
+  it('throws FALLBACK_TO_OPENSLIDE for .svs with unsupported TIFF compression', async () => {
+    const badSvs = createTiledRgbPyramidalTiff({
+      width: 64,
+      height: 64,
+      tileSize: 64,
+      levels: 2,
+      compression: 6, // old-style JPEG unsupported by geotiff
+    });
+    const { vf } = makeLazyVirtualFile('legacy.svs', badSvs);
+
+    await expect(OmeTiffAdapter.open(makeSingleEntry('legacy.svs', vf))).rejects.toMatchObject({
+      code: 'FALLBACK_TO_OPENSLIDE',
+    });
+  });
+});
+
+describe('OME-TIFF 16-bit multi-channel pyramids & histograms', () => {
+  it('supports OME-TIFF v6 SubIFDs and computes histogram percentiles from lowest-res level', async () => {
+    const omeBytes = createOmeTiffUint16({
+      width: 128,
+      height: 128,
+      tileSize: 64,
+      levels: 3,
+      useSubIfds: true,
+      mppX: 0.325,
+      mppY: 0.325,
+    });
+    const { vf, arrayBufferSpy } = makeLazyVirtualFile('sample.ome.tif', omeBytes);
+    const source = await OmeTiffAdapter.open(makeSingleEntry('sample.ome.tif', vf));
+
+    expect(source.metadata.renderMode).toBe('fluorescence');
+    expect(source.metadata.dtype).toBe('uint16');
+    expect(source.metadata.levels).toHaveLength(3);
+    expect(source.metadata.channels).toHaveLength(2);
+    expect(source.metadata.channels[0].name).toBe('DAPI');
+    expect(source.metadata.channels[0].defaultColor).toEqual([0, 0, 255]);
+    expect(source.metadata.channels[1].name).toBe('GFP');
+    expect(source.metadata.mppX).toBeCloseTo(0.325);
+
+    const tile0 = await source.getTile({ level: 0, col: 0, row: 0, channel: 0 });
+    const tile1 = await source.getTile({ level: 0, col: 0, row: 0, channel: 1 });
+    expect(tile0.channels).toBe(1);
+    expect(tile0.dtype).toBe('uint16');
+    const arr0 = tile0.data as Uint16Array;
+    const arr1 = tile1.data as Uint16Array;
+    expect(arr0[0]).toBe(100);
+    expect(arr1[0]).toBe(5100);
+
+    const hist = await source.sampleChannelHistogram!(0, 0);
+    expect(hist.bins).toBeInstanceOf(Uint32Array);
+    expect(hist.bins.length).toBe(256);
+    const totalCount = Array.from(hist.bins).reduce((a, b) => a + b, 0);
+    expect(totalCount).toBe(32 * 32); // strictly lowest-res level (32x32)
+    expect(hist.min).toBe(100);
+    expect(hist.max).toBeGreaterThan(hist.min);
+    expect(hist.p01).toBeGreaterThanOrEqual(hist.min);
+    expect(hist.p998).toBeLessThanOrEqual(hist.max);
+    expect(hist.p998).toBeGreaterThan(hist.p01);
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    await source.close();
+  });
+
+  it('supports legacy trailing reduced-resolution IFDs without SubIFDs', async () => {
+    const omeBytes = createOmeTiffUint16({
+      width: 128,
+      height: 128,
+      tileSize: 64,
+      levels: 3,
+      useSubIfds: false,
+    });
+    const { vf } = makeLazyVirtualFile('legacy.ome.tif', omeBytes);
+    const source = await OmeTiffAdapter.open(makeSingleEntry('legacy.ome.tif', vf));
+
+    expect(source.metadata.levels).toHaveLength(3);
+    expect(source.metadata.channels).toHaveLength(2);
+    const l2Tile = await source.getTile({ level: 2, col: 0, row: 0, channel: 1 });
+    expect(l2Tile.width).toBe(32);
+    expect(l2Tile.height).toBe(32);
+    expect((l2Tile.data as Uint16Array)[0]).toBe(5100);
+
+    await source.close();
+  });
+});
+
+describe('Review Focus #4: Partial multi-file Xenium morphology_focus stitching', () => {
+  it('stitches a partial 2-file subset (0000 + 0002) whose OME-XML declares 4 files and falls back to extraMetadata.pixelSize', async () => {
+    const { file0000, file0002 } = createXeniumMorphologyFocusFiles(true);
+    const vf0 = makeLazyVirtualFile('morphology_focus_0000.ome.tif', file0000, 'run/morphology_focus/morphology_focus_0000.ome.tif');
+    const vf2 = makeLazyVirtualFile('morphology_focus_0002.ome.tif', file0002, 'run/morphology_focus/morphology_focus_0002.ome.tif');
+
+    const entry: DatasetEntry = {
+      id: 'xenium-mf',
+      label: 'morphology_focus',
+      kind: 'xenium-morphology-focus',
+      primaryFile: vf0.vf,
+      files: [vf2.vf, vf0.vf], // intentionally unsorted order
+      extraMetadata: { pixelSize: '0.2125' },
+      priority: 90,
+    };
+
+    expect(await OmeTiffAdapter.canOpen(entry)).toBe(true);
+    const source = await OmeTiffAdapter.open(entry);
+
+    expect(source.metadata.channels).toHaveLength(2);
+    expect(source.metadata.channels[0].name).toBe('DAPI');
+    expect(source.metadata.channels[0].defaultColor).toEqual([0, 0, 255]);
+    expect(source.metadata.channels[1].name).toBe('Interior - RNA');
+    expect(source.metadata.channels[1].defaultColor).toEqual([255, 0, 0]);
+    expect(source.metadata.mppX).toBeCloseTo(0.2125);
+    expect(source.metadata.levels).toHaveLength(2);
+
+    const ch0 = await source.getTile({ level: 0, col: 0, row: 0, channel: 0 });
+    const ch1 = await source.getTile({ level: 0, col: 0, row: 0, channel: 1 });
+    expect((ch0.data as Uint16Array)[0]).toBe(1111);
+    expect((ch1.data as Uint16Array)[0]).toBe(3333);
+    expect(vf0.arrayBufferSpy).not.toHaveBeenCalled();
+    expect(vf2.arrayBufferSpy).not.toHaveBeenCalled();
+
+    await source.close();
+  });
+});
+
+describe('Review Focus #3: Akoya .qptiff 60-IFD lazy parsing', () => {
+  it('groups FullResolution biomarker channels, links ReducedResolution pyramid IFDs, and exposes Overview/Thumbnail/Label without decoding tiles', async () => {
+    const qptiffBytes = createAkoyaQptiff({
+      channels: 19,
+      width: 64,
+      height: 64,
+      tileSize: 32,
+      reducedLevels: 2,
+    });
+    const { vf, arrayBufferSpy } = makeLazyVirtualFile('panel.qptiff', qptiffBytes);
+    const source = await OmeTiffAdapter.open(makeSingleEntry('panel.qptiff', vf));
+
+    expect(source.metadata.formatLabel).toBe('Akoya QPTIFF');
+    expect(source.metadata.renderMode).toBe('fluorescence');
+    expect(source.metadata.channels).toHaveLength(19);
+    expect(source.metadata.channels[0]).toMatchObject({
+      index: 0,
+      name: 'DAPI',
+      defaultColor: [0, 128, 255],
+    });
+    expect(source.metadata.channels[18]).toMatchObject({
+      index: 18,
+      name: 'Marker_18',
+    });
+    expect(source.metadata.levels).toHaveLength(3);
+    expect(source.metadata.mppX).toBeCloseTo(0.5);
+    expect(source.metadata.associatedImages.map((a) => a.name).sort()).toEqual([
+      'label',
+      'overview',
+      'thumbnail',
+    ]);
+
+    // Verify lazy per-channel tile routing on both full and reduced levels
+    const ch0 = await source.getTile({ level: 0, col: 0, row: 0, channel: 0 });
+    const ch18 = await source.getTile({ level: 0, col: 0, row: 0, channel: 18 });
+    const ch18Low = await source.getTile({ level: 2, col: 0, row: 0, channel: 18 });
+    expect((ch0.data as Uint8Array)[0]).toBe(1);
+    expect((ch18.data as Uint8Array)[0]).toBe(19);
+    expect((ch18Low.data as Uint8Array)[0]).toBe(19);
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+
+    await source.close();
+  });
+});
