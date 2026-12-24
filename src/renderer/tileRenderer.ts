@@ -183,7 +183,8 @@ export class WebGLTileRenderer {
   private gpuBytes = 0;
   private readonly inFlight = new Map<string, AbortController>();
   private readonly failedTiles = new Set<string>();
-  private lastProtectedKeys = new Set<string>();
+  private lastTargetKeys = new Set<string>();
+  private lastFallbackKeys = new Set<string>();
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -247,7 +248,8 @@ export class WebGLTileRenderer {
     this.abortAllInFlight();
     this.clearGpuCache();
     this.failedTiles.clear();
-    this.lastProtectedKeys.clear();
+    this.lastTargetKeys.clear();
+    this.lastFallbackKeys.clear();
 
     this.source = source;
     this.sortedLevelsAsc = source
@@ -274,7 +276,8 @@ export class WebGLTileRenderer {
     this.generation += 1;
     this.abortAllInFlight();
     this.failedTiles.clear();
-    this.lastProtectedKeys.clear();
+    this.lastTargetKeys.clear();
+    this.lastFallbackKeys.clear();
     this.zIndex = z;
   }
 
@@ -306,35 +309,22 @@ export class WebGLTileRenderer {
     const targetLevel = selectPyramidLevel(this.sortedLevelsAsc, this.camera.zoom, this.dpr);
     const visibleTiles = computeVisibleTiles(this.camera, this.cssWidth, this.cssHeight, targetLevel);
     const wantedKeys = new Set<string>();
-    const protectedKeys = new Set<string>();
+    const targetKeys = new Set<string>();
+    const fallbackKeys = new Set<string>();
     const activeChannels =
       source.metadata.renderMode === 'fluorescence'
         ? this.channelConfigs.filter((c) => c.visible && c.opacity > 0)
         : [];
     let targetProtectedBytes = 0;
 
-    // Pre-sum cached target-level bytes so iteration order cannot trigger thrash requests
-    if (source.metadata.renderMode === 'brightfield') {
-      for (const { col, row } of visibleTiles) {
-        const key = makeGpuKey(source.id, targetLevel.level, col, row, undefined, this.zIndex, this.tIndex);
-        const entry = this.gpuCache.get(key);
-        if (entry) targetProtectedBytes += entry.byteLength;
-      }
-    } else {
-      const seenTargetKeys = new Set<string>();
-      for (const ch of activeChannels) {
-        for (const { col, row } of visibleTiles) {
-          const key = makeGpuKey(source.id, targetLevel.level, col, row, ch.index, this.zIndex, this.tIndex);
-          if (seenTargetKeys.has(key)) continue;
-          const entry = this.gpuCache.get(key);
-          if (entry) {
-            seenTargetKeys.add(key);
-            targetProtectedBytes += entry.byteLength;
-          }
-        }
-      }
+    interface MissingTile {
+      col: number;
+      row: number;
+      channel: number | undefined;
+      key: string;
+      estimatedBytes: number;
     }
-    const targetBudgetFull = targetProtectedBytes >= this.maxGpuBytes;
+    const missingTiles: MissingTile[] = [];
 
     gl.bindVertexArray(this.quadVao);
 
@@ -351,21 +341,27 @@ export class WebGLTileRenderer {
         const key = makeGpuKey(source.id, targetLevel.level, col, row, undefined, this.zIndex, this.tIndex);
         const entry = this.touchGpuEntry(key);
         if (entry) {
-          protectedKeys.add(key);
+          if (!targetKeys.has(key)) {
+            targetKeys.add(key);
+            targetProtectedBytes += entry.byteLength;
+          }
           const rect = this.tileWorldRect(targetLevel, col, row);
           this.drawQuad(this.brightfieldProg, entry.texture, rect, [0, 0, 1, 1]);
         } else {
-          if (!targetBudgetFull && !this.failedTiles.has(key)) {
-            wantedKeys.add(key);
-            this.requestTile(source, targetLevel, col, row, undefined, key);
-          }
+          missingTiles.push({
+            col,
+            row,
+            channel: undefined,
+            key,
+            estimatedBytes: this.estimateTileBytes(source, targetLevel, col, row),
+          });
           this.drawFallbackAncestors(
             source.id,
             targetLevel,
             col,
             row,
             undefined,
-            protectedKeys,
+            fallbackKeys,
             (rect, uvRect, ancestorEntry) => {
               this.drawQuad(this.brightfieldProg, ancestorEntry.texture, rect, uvRect);
             }
@@ -381,21 +377,27 @@ export class WebGLTileRenderer {
           const key = makeGpuKey(source.id, targetLevel.level, col, row, ch.index, this.zIndex, this.tIndex);
           const entry = this.touchGpuEntry(key);
           if (entry) {
-            protectedKeys.add(key);
+            if (!targetKeys.has(key)) {
+              targetKeys.add(key);
+              targetProtectedBytes += entry.byteLength;
+            }
             const rect = this.tileWorldRect(targetLevel, col, row);
             this.drawFluorescenceEntry(entry, ch, rect, [0, 0, 1, 1]);
           } else {
-            if (!targetBudgetFull && !this.failedTiles.has(key)) {
-              wantedKeys.add(key);
-              this.requestTile(source, targetLevel, col, row, ch.index, key);
-            }
+            missingTiles.push({
+              col,
+              row,
+              channel: ch.index,
+              key,
+              estimatedBytes: this.estimateTileBytes(source, targetLevel, col, row),
+            });
             this.drawFallbackAncestors(
               source.id,
               targetLevel,
               col,
               row,
               ch.index,
-              protectedKeys,
+              fallbackKeys,
               (rect, uvRect, ancestorEntry) => {
                 this.drawFluorescenceEntry(ancestorEntry, ch, rect, uvRect);
               }
@@ -406,9 +408,32 @@ export class WebGLTileRenderer {
     }
 
     gl.bindVertexArray(null);
-    this.lastProtectedKeys = protectedKeys;
+
+    // Reserve budget for already-in-flight visible tiles first so arrivals do not churn requests
+    let reservedBytes = 0;
+    const seenMissing = new Set<string>();
+    for (const m of missingTiles) {
+      if (seenMissing.has(m.key) || !this.inFlight.has(m.key)) continue;
+      if (targetProtectedBytes + reservedBytes + m.estimatedBytes <= this.maxGpuBytes) {
+        wantedKeys.add(m.key);
+        reservedBytes += m.estimatedBytes;
+        seenMissing.add(m.key);
+      }
+    }
+    for (const m of missingTiles) {
+      if (seenMissing.has(m.key) || this.inFlight.has(m.key) || this.failedTiles.has(m.key)) continue;
+      if (targetProtectedBytes + reservedBytes + m.estimatedBytes <= this.maxGpuBytes) {
+        wantedKeys.add(m.key);
+        reservedBytes += m.estimatedBytes;
+        seenMissing.add(m.key);
+        this.requestTile(source, targetLevel, m.col, m.row, m.channel, m.key);
+      }
+    }
+
+    this.lastTargetKeys = targetKeys;
+    this.lastFallbackKeys = fallbackKeys;
     this.cancelOffscreenRequests(wantedKeys);
-    this.evictIfNeeded(protectedKeys);
+    this.evictIfNeeded();
   }
 
   getGpuStats(): { textureCount: number; gpuBytes: number; pendingRequests: number } {
@@ -430,7 +455,8 @@ export class WebGLTileRenderer {
     this.abortAllInFlight();
     this.clearGpuCache();
     this.failedTiles.clear();
-    this.lastProtectedKeys.clear();
+    this.lastTargetKeys.clear();
+    this.lastFallbackKeys.clear();
 
     const gl = this.gl;
     if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
@@ -652,8 +678,21 @@ export class WebGLTileRenderer {
 
     this.gpuCache.set(key, { texture, width, height, byteLength, format });
     this.gpuBytes += byteLength;
-    this.evictIfNeeded(this.lastProtectedKeys);
-    return true;
+    this.evictIfNeeded(key);
+    return this.gpuCache.has(key);
+  }
+
+  private estimateTileBytes(source: SlideSource, level: PyramidLevel, col: number, row: number): number {
+    const x0 = col * level.tileWidth;
+    const y0 = row * level.tileHeight;
+    const w = Math.min(level.tileWidth, Math.max(1, level.width - x0));
+    const h = Math.min(level.tileHeight, Math.max(1, level.height - y0));
+    let bpp = 4; // brightfield RGBA8 (incl. expanded grayscale) and float32 R32F
+    if (source.metadata.renderMode === 'fluorescence') {
+      if (source.metadata.dtype === 'uint16') bpp = 2;
+      else if (source.metadata.dtype === 'uint8') bpp = 1;
+    }
+    return w * h * bpp;
   }
 
   private uploadTileTexture(
@@ -760,23 +799,39 @@ export class WebGLTileRenderer {
     return entry;
   }
 
-  private evictIfNeeded(protectedKeys?: Set<string>): void {
+  private evictIfNeeded(keepKey?: string): void {
     if (this.gpuBytes <= this.maxGpuBytes) return;
 
-    // First pass: evict oldest non-protected entries
-    if (protectedKeys && protectedKeys.size > 0) {
-      for (const [key, entry] of this.gpuCache) {
-        if (this.gpuBytes <= this.maxGpuBytes) break;
-        if (protectedKeys.has(key)) continue;
-        this.gl.deleteTexture(entry.texture);
-        this.gpuCache.delete(key);
-        this.gpuBytes -= entry.byteLength;
-      }
+    // Tier 1: evict off-screen entries (neither target nor fallback, and not keepKey)
+    for (const [key, entry] of this.gpuCache) {
+      if (this.gpuBytes <= this.maxGpuBytes) return;
+      if (key === keepKey || this.lastTargetKeys.has(key) || this.lastFallbackKeys.has(key)) continue;
+      this.gl.deleteTexture(entry.texture);
+      this.gpuCache.delete(key);
+      this.gpuBytes -= entry.byteLength;
     }
 
-    // Second pass: enforce hard VRAM ceiling even if protected entries exceed maxGpuBytes
+    // Tier 2: evict fallback parent entries so incoming target tiles replace fallbacks cleanly
     for (const [key, entry] of this.gpuCache) {
-      if (this.gpuBytes <= this.maxGpuBytes) break;
+      if (this.gpuBytes <= this.maxGpuBytes) return;
+      if (key === keepKey || this.lastTargetKeys.has(key)) continue;
+      this.gl.deleteTexture(entry.texture);
+      this.gpuCache.delete(key);
+      this.gpuBytes -= entry.byteLength;
+    }
+
+    // Tier 3: evict oldest active target entries (still protecting keepKey)
+    for (const [key, entry] of this.gpuCache) {
+      if (this.gpuBytes <= this.maxGpuBytes) return;
+      if (key === keepKey) continue;
+      this.gl.deleteTexture(entry.texture);
+      this.gpuCache.delete(key);
+      this.gpuBytes -= entry.byteLength;
+    }
+
+    // Safety cap: evict anything remaining if still above maxGpuBytes
+    for (const [key, entry] of this.gpuCache) {
+      if (this.gpuBytes <= this.maxGpuBytes) return;
       this.gl.deleteTexture(entry.texture);
       this.gpuCache.delete(key);
       this.gpuBytes -= entry.byteLength;

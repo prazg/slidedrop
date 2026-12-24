@@ -407,7 +407,7 @@ describe('WebGLTileRenderer', () => {
     });
   });
 
-  it('evicts oldest GPU textures via LRU when gpuBytes exceeds maxGpuBytes', async () => {
+  it('evicts oldest GPU textures via LRU when panning loads tiles beyond maxGpuBytes', async () => {
     const mock = createMockWebGL2();
     const cache = createFakeTileCache();
     const canvas = document.createElement('canvas');
@@ -416,11 +416,20 @@ describe('WebGLTileRenderer', () => {
     const renderer = new WebGLTileRenderer(canvas, cache, { gl: mock.gl, maxGpuBytes });
 
     const slide = makeSlide('lru-slide', 'brightfield', 'uint8', () => Promise.resolve(makeRgbaTile(64)));
-    renderer.resize(128, 128, 1);
+    renderer.resize(64, 64, 1);
     renderer.setSlide(slide);
-    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 1.0, rotationRad: 0 });
-    renderer.render(); // requests all 4 level-0 tiles
-    await flushMicrotasks();
+
+    const centers: Array<[number, number]> = [
+      [32, 32],
+      [96, 32],
+      [32, 96],
+      [96, 96],
+    ];
+    for (const [cx, cy] of centers) {
+      renderer.setCamera({ centerX: cx, centerY: cy, zoom: 1.0, rotationRad: 0 });
+      renderer.render();
+      await flushMicrotasks();
+    }
 
     const stats = renderer.getGpuStats();
     expect(stats.gpuBytes).toBeLessThanOrEqual(maxGpuBytes);
@@ -718,76 +727,116 @@ describe('WebGLTileRenderer', () => {
     expect(renderer.getGpuStats().gpuBytes).toBe(64 * 64 * 4);
   });
 
-  it('protects active parent fallback tiles during async upload eviction and stops thrashing when working set fills maxGpuBytes', async () => {
-    const mock = createMockWebGL2();
-    const cache = createFakeTileCache();
+  it('enforces 3-tier priority eviction (off-screen before fallback before target) and prevents self-eviction/thrashing with onTilesUpdated render loops at 2.5x tileBytes', async () => {
     const canvas = document.createElement('canvas');
     const tileBytes = 64 * 64 * 4;
-    const maxGpuBytes = tileBytes * 3;
-    const renderer = new WebGLTileRenderer(canvas, cache, { gl: mock.gl, maxGpuBytes });
 
-    const deferredL0 = new Map<string, ReturnType<typeof makeDeferred<DecodedTile>>>();
-    const getTile = vi.fn((req: TileRequest) => {
-      if (req.level === 1) {
+    // Part A: Tier 1 (off-screen) evicted before Tier 2 (fallback parent) when a new target arrives
+    const tierMock = createMockWebGL2();
+    const tierRenderer = new WebGLTileRenderer(canvas, createFakeTileCache(), {
+      gl: tierMock.gl,
+      maxGpuBytes: tileBytes * 2,
+    });
+    const tierDeferred = new Map<string, ReturnType<typeof makeDeferred<DecodedTile>>>();
+    const tierSlide = makeSlide('tier-slide', 'brightfield', 'uint8', (req) => {
+      if (req.level === 1 || (req.level === 0 && req.col === 1 && req.row === 1)) {
         return Promise.resolve(makeRgbaTile(64));
       }
       const d = makeDeferred<DecodedTile>();
-      deferredL0.set(`${req.col}:${req.row}`, d);
+      tierDeferred.set(`${req.col}:${req.row}`, d);
       return d.promise;
     });
-    const slide = makeSlide('protect-parent', 'brightfield', 'uint8', getTile);
-
-    // 1. Cache parent level-1 tile (tex #1)
-    renderer.resize(128, 128, 1);
-    renderer.setSlide(slide);
-    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 0.5, rotationRad: 0 });
-    renderer.render();
+    tierRenderer.resize(64, 64, 1);
+    tierRenderer.setSlide(tierSlide);
+    // Load parent level-1 tile (tex #0)
+    tierRenderer.setCamera({ centerX: 64, centerY: 64, zoom: 0.5, rotationRad: 0 });
+    tierRenderer.render();
     await flushMicrotasks();
-    const parentTex = mock.spies.createTexture.mock.results[0].value as object;
+    const parentTexA = tierMock.spies.createTexture.mock.results[0].value as object;
 
-    // 2. Zoom to level-0 where parent is drawn as fallback -> lastProtectedKeys = { parent }
-    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 1.0, rotationRad: 0 });
-    renderer.render();
-    expect(deferredL0.size).toBe(4);
+    // Load off-screen level-0 tile (1,1) (tex #1)
+    tierRenderer.setCamera({ centerX: 96, centerY: 96, zoom: 1.0, rotationRad: 0 });
+    tierRenderer.render();
+    await flushMicrotasks();
+    const offscreenTex = tierMock.spies.createTexture.mock.results[1].value as object;
 
-    // Resolve first 3 child tiles: cache reaches [parent, C0, C1, C2] (4 > 3).
-    // Parent is in lastProtectedKeys so C0 (oldest non-protected) must be evicted instead of parent.
-    deferredL0.get('0:0')?.resolve(makeRgbaTile(64));
-    await flushMicrotasks();
-    const child0Tex = mock.spies.createTexture.mock.results[1].value as object;
-    deferredL0.get('1:0')?.resolve(makeRgbaTile(64));
-    await flushMicrotasks();
-    deferredL0.get('0:1')?.resolve(makeRgbaTile(64));
+    // Pan to (0,0) where (1,1) is off-screen and level-1 parent is drawn as fallback
+    tierRenderer.setCamera({ centerX: 32, centerY: 32, zoom: 1.0, rotationRad: 0 });
+    tierRenderer.render();
+    tierDeferred.get('0:0')?.resolve(makeRgbaTile(64));
     await flushMicrotasks();
 
-    expect(mock.deletedTextures).toContain(child0Tex);
-    expect(mock.deletedTextures).not.toContain(parentTex);
-    expect(renderer.getGpuStats().gpuBytes).toBeLessThanOrEqual(maxGpuBytes);
+    expect(tierMock.deletedTextures).toContain(offscreenTex);
+    expect(tierMock.deletedTextures).not.toContain(parentTexA);
+    expect(tierRenderer.getGpuStats().gpuBytes).toBe(tileBytes * 2);
 
-    // 3. Working-set thrash guard: when 3 target-level tiles fill maxGpuBytes (3 * tileBytes),
-    // rendering with a 4th missing target tile must NOT request new fetches in a thrash loop.
-    const smallMax = tileBytes * 2;
+    // Part B: Regression for Fix Round 2 — onTilesUpdated triggers render() between arrivals
+    // with non-integer-multiple maxGpuBytes = Math.floor(2.5 * tileBytes), 4 visible tiles + 1 fallback parent.
     const thrashMock = createMockWebGL2();
-    const thrashGetTile = vi.fn(() => Promise.resolve(makeRgbaTile(64)));
-    const thrashRenderer = new WebGLTileRenderer(canvas, createFakeTileCache(), {
-      gl: thrashMock.gl,
-      maxGpuBytes: smallMax,
+    const nonMultipleMax = Math.floor(2.5 * tileBytes);
+    const thrashDeferred = new Map<string, ReturnType<typeof makeDeferred<DecodedTile>>>();
+    const thrashGetTile = vi.fn((req: TileRequest) => {
+      if (req.level === 1) {
+        return Promise.resolve(makeRgbaTile(64));
+      }
+      const key = `${req.col}:${req.row}`;
+      const d = makeDeferred<DecodedTile>();
+      thrashDeferred.set(key, d);
+      return d.promise;
     });
-    const thrashSlide = makeSlide('thrash-slide', 'brightfield', 'uint8', thrashGetTile);
+    let thrashRenderer!: WebGLTileRenderer;
+    const onTilesUpdated = vi.fn(() => {
+      thrashRenderer.render();
+    });
+    thrashRenderer = new WebGLTileRenderer(canvas, createFakeTileCache(), {
+      gl: thrashMock.gl,
+      maxGpuBytes: nonMultipleMax,
+      onTilesUpdated,
+    });
+    const thrashSlide = makeSlide('thrash-2p5', 'brightfield', 'uint8', thrashGetTile);
+
+    // Cache level-1 fallback parent first
     thrashRenderer.resize(128, 128, 1);
     thrashRenderer.setSlide(thrashSlide);
+    thrashRenderer.setCamera({ centerX: 64, centerY: 64, zoom: 0.5, rotationRad: 0 });
+    thrashRenderer.render();
+    await flushMicrotasks();
+    const parentTexB = thrashMock.spies.createTexture.mock.results[0].value as object;
+
+    // Zoom to level-0 where 4 tiles are visible; budget allows at most 2 target tiles
     thrashRenderer.setCamera({ centerX: 64, centerY: 64, zoom: 1.0, rotationRad: 0 });
     thrashRenderer.render();
-    await flushMicrotasks();
-    const callsAfterInitial = thrashGetTile.mock.calls.length;
-    expect(thrashRenderer.getGpuStats().gpuBytes).toBe(smallMax);
+    expect(thrashDeferred.size).toBe(2);
 
-    // Subsequent render sees 2 cached target tiles filling smallMax -> zero new requests
+    const orderedKeys = Array.from(thrashDeferred.keys());
+    // Resolve first target tile -> triggers onTilesUpdated() -> render(), zero self-eviction
+    thrashDeferred.get(orderedKeys[0])?.resolve(makeRgbaTile(64));
+    await flushMicrotasks();
+    const firstTargetTex = thrashMock.spies.createTexture.mock.results[1].value as object;
+    expect(thrashMock.deletedTextures).not.toContain(firstTargetTex);
+    expect(thrashRenderer.getGpuStats().gpuBytes).toBeLessThanOrEqual(nonMultipleMax);
+
+    // Resolve second target tile -> Tier 2 evicts fallback parent instead of either target tile!
+    thrashDeferred.get(orderedKeys[1])?.resolve(makeRgbaTile(64));
+    await flushMicrotasks();
+    const secondTargetTex = thrashMock.spies.createTexture.mock.results[2].value as object;
+    expect(thrashMock.deletedTextures).toContain(parentTexB);
+    expect(thrashMock.deletedTextures).not.toContain(firstTargetTex);
+    expect(thrashMock.deletedTextures).not.toContain(secondTargetTex);
+    expect(thrashRenderer.getGpuStats().textureCount).toBe(2);
+    expect(thrashRenderer.getGpuStats().gpuBytes).toBe(tileBytes * 2);
+    expect(thrashRenderer.getGpuStats().gpuBytes).toBeLessThanOrEqual(nonMultipleMax);
+
+    // Subsequent renders must NOT schedule additional requests (zero thrash loop)
+    const totalCalls = thrashGetTile.mock.calls.length;
+    const totalUpdates = onTilesUpdated.mock.calls.length;
+    expect(totalCalls).toBe(3); // 1 parent + 2 target tiles
     thrashRenderer.render();
     await flushMicrotasks();
-    expect(thrashGetTile.mock.calls.length).toBe(callsAfterInitial);
+    expect(thrashGetTile.mock.calls.length).toBe(totalCalls);
+    expect(onTilesUpdated.mock.calls.length).toBe(totalUpdates);
 
-    // Single tile exceeding maxGpuBytes is rejected without allocating a GPU texture or retrying
+    // Part C: Tile budget exceeding maxGpuBytes is skipped upfront without fetching, allocating, or retrying
     const tinyMock = createMockWebGL2();
     const tinyGetTile = vi.fn(() => Promise.resolve(makeRgbaTile(64)));
     const tinyOnUpdated = vi.fn();
@@ -801,10 +850,10 @@ describe('WebGLTileRenderer', () => {
     tinyRenderer.setCamera({ centerX: 32, centerY: 32, zoom: 1.0, rotationRad: 0 });
     tinyRenderer.render();
     await flushMicrotasks();
-    expect(tinyMock.spies.createTexture).not.toHaveBeenCalled();
-    expect(tinyOnUpdated).not.toHaveBeenCalled();
     tinyRenderer.render();
     await flushMicrotasks();
-    expect(tinyGetTile).toHaveBeenCalledTimes(1);
+    expect(tinyGetTile).not.toHaveBeenCalled();
+    expect(tinyMock.spies.createTexture).not.toHaveBeenCalled();
+    expect(tinyOnUpdated).not.toHaveBeenCalled();
   });
 });
