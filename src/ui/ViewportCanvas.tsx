@@ -325,7 +325,8 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       return { x: clientX - rect.left, y: clientY - rect.top };
     };
 
-    const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.target !== canvasRef.current) return;
       if (e.button !== 0 && e.button !== 1) return;
       const pos = getLocalPos(e.clientX, e.clientY);
       activePointersRef.current.set(e.pointerId, pos);
@@ -366,7 +367,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       };
     };
 
-    const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
       const pos = getLocalPos(e.clientX, e.clientY);
       const { w, h } = viewSizeRef.current;
       const slidePt = screenToSlide(cameraRef.current, w, h, pos.x, pos.y);
@@ -420,7 +421,8 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       }
     };
 
-    const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
+    const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+      if (e.target !== canvasRef.current && !activePointersRef.current.has(e.pointerId)) return;
       const drag = dragStateRef.current;
       const pos = getLocalPos(e.clientX, e.clientY);
       activePointersRef.current.delete(e.pointerId);
@@ -430,19 +432,21 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       }
 
       // Clean click (no drag) in ruler or area mode appends a vertex.
-      if (!drag.moved && draftKindRef.current && e.button === 0) {
+      if (
+        e.target === canvasRef.current &&
+        !drag.moved &&
+        draftKindRef.current &&
+        e.button === 0
+      ) {
         const { w, h } = viewSizeRef.current;
         const slidePt = screenToSlide(cameraRef.current, w, h, pos.x, pos.y);
-        setDraftPoints((prev) => {
-          const next = [...prev, slidePt];
-          // Auto-finish simple 2-point distance? Keep open for multi-segment polyline; double-click/Enter commits.
-          return next;
-        });
+        setDraftPoints((prev) => [...prev, slidePt]);
         setPreviewPoint(slidePt);
       }
     };
 
-    const handleDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const handleDoubleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+      if (e.target !== canvasRef.current) return;
       if (draftKindRef.current) {
         commitDraftMeasurement();
         return;
@@ -486,20 +490,20 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       <div
         ref={containerRef}
         className={`relative min-w-0 flex-1 overflow-hidden bg-[#0B0E14] select-none touch-none ${cursorClass}`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={(e) => {
-          activePointersRef.current.delete(e.pointerId);
-          dragStateRef.current = { ...dragStateRef.current, mode: 'idle' };
-        }}
-        onPointerLeave={() => onCursorMove(null)}
-        onDoubleClick={handleDoubleClick}
       >
         <canvas
           ref={canvasRef}
           data-testid="viewport-canvas"
           className="block h-full w-full"
+          onPointerDown={handlePointerDown}
+          onPointerMove={handlePointerMove}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={(e) => {
+            activePointersRef.current.delete(e.pointerId);
+            dragStateRef.current = { ...dragStateRef.current, mode: 'idle' };
+          }}
+          onPointerLeave={() => onCursorMove(null)}
+          onDoubleClick={handleDoubleClick}
         />
 
         {webglError && (

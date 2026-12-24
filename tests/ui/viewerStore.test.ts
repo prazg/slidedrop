@@ -268,4 +268,74 @@ describe('viewerStore', () => {
     expect(result.current.channelConfigs[0].max).toBe(51);
     expect(result.current.channelConfigs[1].max).toBe(1250);
   });
+
+  it('guards lazy histogram cache, loading state, and auto-contrast by source object identity across same-ID re-opens', async () => {
+    let resolveA!: (h: ChannelHistogram) => void;
+    let resolveB!: (h: ChannelHistogram) => void;
+
+    const slideA = makeHighPlexSource(
+      'shared-id',
+      4,
+      () =>
+        new Promise<ChannelHistogram>((resolve) => {
+          resolveA = resolve;
+        })
+    );
+    const slideB = makeHighPlexSource(
+      'shared-id',
+      4,
+      () =>
+        new Promise<ChannelHistogram>((resolve) => {
+          resolveB = resolve;
+        })
+    );
+
+    const { result } = renderHook(() => useViewerStore());
+
+    await act(async () => {
+      await result.current.openSlideSource(slideA.source);
+    });
+
+    // Start in-flight histogram + auto-contrast on Slide A
+    let autoPromiseA!: Promise<void>;
+    act(() => {
+      autoPromiseA = result.current.autoContrastChannel(0);
+    });
+    expect(result.current.isChannelHistogramLoading(0)).toBe(true);
+
+    // Re-open Slide B with the exact same id ('shared-id')
+    await act(async () => {
+      await result.current.openSlideSource(slideB.source);
+    });
+    expect(result.current.isChannelHistogramLoading(0)).toBe(false);
+
+    // Start in-flight histogram on Slide B
+    let promiseB!: Promise<ChannelHistogram | null>;
+    act(() => {
+      promiseB = result.current.ensureChannelHistogram(0);
+    });
+    expect(result.current.isChannelHistogramLoading(0)).toBe(true);
+
+    // Resolve stale Slide A request: must NOT cache, clear Slide B loading, or alter Slide B range
+    const histA = makeHistogram(999, 1999);
+    await act(async () => {
+      resolveA(histA);
+      await autoPromiseA;
+    });
+
+    expect(result.current.getChannelHistogram(0)).toBeUndefined();
+    expect(result.current.isChannelHistogramLoading(0)).toBe(true);
+    expect(result.current.channelConfigs[0].min).toBe(0);
+    expect(result.current.channelConfigs[0].max).toBe(65535);
+
+    // Now resolve Slide B request: commits cleanly
+    const histB = makeHistogram(42, 4200);
+    await act(async () => {
+      resolveB(histB);
+      await promiseB;
+    });
+
+    expect(result.current.getChannelHistogram(0)).toEqual(histB);
+    expect(result.current.isChannelHistogramLoading(0)).toBe(false);
+  });
 });

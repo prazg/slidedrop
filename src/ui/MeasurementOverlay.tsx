@@ -317,7 +317,13 @@ export function MeasurementOverlay({
           <button
             key={`del-${item.id}`}
             type="button"
-            onClick={() => onRemoveMeasurement(item.id)}
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+            onDoubleClick={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemoveMeasurement(item.id);
+            }}
             title="Remove measurement"
             aria-label="Remove measurement"
             style={{ left: `${anchor.x}px`, top: `${anchor.y}px` }}

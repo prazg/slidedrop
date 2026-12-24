@@ -1,5 +1,5 @@
 import { ChevronDown, ChevronRight, Copy, Check, Image as ImageIcon, Search } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { SlideSource } from '../core/types';
 
 export interface MetadataTabProps {
@@ -20,13 +20,28 @@ function AssociatedImageCard({
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [failed, setFailed] = useState(false);
+  const reqGenRef = useRef(0);
+
+  useEffect(() => {
+    setDataUrl(null);
+    setLoading(false);
+    setFailed(false);
+    return () => {
+      reqGenRef.current += 1;
+    };
+  }, [source, name]);
 
   const load = async () => {
     if (loading || dataUrl || !source.getAssociatedImage) return;
+    const gen = reqGenRef.current;
     setLoading(true);
     setFailed(false);
     try {
       const bitmap = await source.getAssociatedImage(name);
+      if (gen !== reqGenRef.current) {
+        bitmap?.close?.();
+        return;
+      }
       if (!bitmap) {
         setFailed(true);
         return;
@@ -44,9 +59,13 @@ function AssociatedImageCard({
       bitmap.close?.();
       setDataUrl(canvas.toDataURL('image/png'));
     } catch {
-      setFailed(true);
+      if (gen === reqGenRef.current) {
+        setFailed(true);
+      }
     } finally {
-      setLoading(false);
+      if (gen === reqGenRef.current) {
+        setLoading(false);
+      }
     }
   };
 
@@ -91,7 +110,7 @@ export function MetadataTab({ source }: MetadataTabProps) {
     setPropQuery('');
     setXmlOpen(false);
     setCopiedXml(false);
-  }, [source.id]);
+  }, [source]);
 
   const filteredProps = useMemo(() => {
     const entries = Object.entries(metadata.properties);
@@ -206,7 +225,7 @@ export function MetadataTab({ source }: MetadataTabProps) {
           <div className="space-y-2">
             {metadata.associatedImages.map((img) => (
               <AssociatedImageCard
-                key={img.name}
+                key={`${source.id}:${img.name}`}
                 source={source}
                 name={img.name}
                 width={img.width}

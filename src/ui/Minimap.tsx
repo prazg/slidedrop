@@ -152,6 +152,9 @@ export function Minimap({ source, camera, viewWidth, viewHeight, onPanTo }: Mini
     <div
       className="pointer-events-auto overflow-hidden rounded-lg border border-[#1E2636] bg-[#0B0E14]/90 p-1 shadow-2xl backdrop-blur-sm"
       title="Minimap — click or drag to jump"
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
     >
       <div
         role="button"
@@ -160,20 +163,25 @@ export function Minimap({ source, camera, viewWidth, viewHeight, onPanTo }: Mini
         style={{ width: `${miniW}px`, height: `${miniH}px` }}
         className="relative cursor-crosshair overflow-hidden rounded bg-[#121722]"
         onPointerDown={(e) => {
+          e.stopPropagation();
           draggingRef.current = true;
-          e.currentTarget.setPointerCapture(e.pointerId);
+          e.currentTarget.setPointerCapture?.(e.pointerId);
           jumpFromPointer(e);
         }}
         onPointerMove={(e) => {
           if (!draggingRef.current) return;
+          e.stopPropagation();
           jumpFromPointer(e);
         }}
-        onPointerUp={() => {
+        onPointerUp={(e) => {
+          e.stopPropagation();
           draggingRef.current = false;
         }}
-        onPointerCancel={() => {
+        onPointerCancel={(e) => {
+          e.stopPropagation();
           draggingRef.current = false;
         }}
+        onDoubleClick={(e) => e.stopPropagation()}
       >
         <canvas
           ref={thumbCanvasRef}

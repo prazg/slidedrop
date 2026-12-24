@@ -432,10 +432,11 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
       }
 
       setHistogramLoadingKeys((prev) => ({ ...prev, [key]: true }));
-      const promise = active
+      let promise!: Promise<ChannelHistogram | null>;
+      promise = active
         .sampleChannelHistogram(channelIndex, z)
         .then((hist) => {
-          if (sourceRef.current?.id === active.id) {
+          if (sourceRef.current === active) {
             histogramCacheRef.current.set(key, hist);
             setHistograms((prev) => ({ ...prev, [key]: hist }));
           }
@@ -443,13 +444,15 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
         })
         .catch(() => null)
         .finally(() => {
-          histogramInFlightRef.current.delete(key);
-          setHistogramLoadingKeys((prev) => {
-            if (!prev[key]) return prev;
-            const next = { ...prev };
-            delete next[key];
-            return next;
-          });
+          if (histogramInFlightRef.current.get(key) === promise) {
+            histogramInFlightRef.current.delete(key);
+            setHistogramLoadingKeys((prev) => {
+              if (!prev[key]) return prev;
+              const next = { ...prev };
+              delete next[key];
+              return next;
+            });
+          }
         });
 
       histogramInFlightRef.current.set(key, promise);
@@ -483,7 +486,7 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
       const active = sourceRef.current;
       if (!active) return;
       const hist = await ensureChannelHistogram(channelIndex);
-      if (!hist || sourceRef.current?.id !== active.id) return;
+      if (!hist || sourceRef.current !== active) return;
       const minSpan = active.metadata.dtype === 'float32' ? 1e-4 : 1;
       const nextMin = hist.p01;
       const nextMax = Math.max(hist.p998, nextMin + minSpan);

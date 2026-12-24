@@ -10,7 +10,12 @@ export function ZStackBar({ zIndex, sizeZ, onChange }: ZStackBarProps) {
   if (sizeZ <= 1) return null;
 
   return (
-    <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-[#1E2636] bg-[#121722]/90 px-3 py-1.5 shadow-xl backdrop-blur-sm">
+    <div
+      className="pointer-events-auto flex items-center gap-2 rounded-lg border border-[#1E2636] bg-[#121722]/90 px-3 py-1.5 shadow-xl backdrop-blur-sm"
+      onPointerDown={(e) => e.stopPropagation()}
+      onPointerUp={(e) => e.stopPropagation()}
+      onDoubleClick={(e) => e.stopPropagation()}
+    >
       <Layers className="h-3.5 w-3.5 text-cyan-400" />
       <span className="font-mono text-[11px] font-medium text-slate-300">Z</span>
       <button
