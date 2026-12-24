@@ -1,0 +1,253 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  OpenSlideWasmAdapter,
+  createOpenSlideWasmAdapter,
+  type OpenSlideBackend,
+  type OpenSlideHandle,
+} from '../../src/adapters/openslide/OpenSlideWasmSlideSource';
+import { SlideLoadError } from '../../src/core/errors';
+import type { DatasetEntry, VirtualFile } from '../../src/core/types';
+
+function makeVirtualFile(path: string, content = 'stub'): VirtualFile {
+  const name = path.split('/').pop() ?? path;
+  const encoded = new TextEncoder().encode(content);
+  const bytes: Uint8Array<ArrayBuffer> = new Uint8Array(encoded.byteLength);
+  bytes.set(encoded);
+  const file = new File([bytes], name);
+
+  return {
+    name,
+    path,
+    size: file.size,
+    async slice(start: number, end: number): Promise<ArrayBuffer> {
+      return file.slice(start, end).arrayBuffer();
+    },
+    async getFile(): Promise<File> {
+      return file;
+    },
+  };
+}
+
+function makeMockHandle(): {
+  handle: OpenSlideHandle;
+  readRegionMock: ReturnType<typeof vi.fn>;
+  closeMock: ReturnType<typeof vi.fn>;
+} {
+  const props = new Map<string, string>([
+    ['openslide.vendor', 'mirax'],
+    ['openslide.mpp-x', '0.2425'],
+    ['openslide.mpp-y', '0.2428'],
+    ['openslide.objective-power', '40'],
+  ]);
+
+  const readRegionMock = vi.fn(
+    async (_x: number, _y: number, _level: number, width: number, height: number) => {
+      const rgba = new Uint8ClampedArray(width * height * 4);
+      for (let i = 0; i < rgba.length; i += 4) {
+        rgba[i] = 12;
+        rgba[i + 1] = 34;
+        rgba[i + 2] = 56;
+        rgba[i + 3] = 255;
+      }
+      return rgba;
+    }
+  );
+  const closeMock = vi.fn(async () => {});
+
+  const handle: OpenSlideHandle = {
+    getLevelCount: vi.fn(async () => 3),
+    getLevelDimensions: vi.fn(async (level: number): Promise<[number, number]> => {
+      if (level === 0) return [4096, 4096];
+      if (level === 1) return [2048, 2048];
+      return [1024, 1024];
+    }),
+    getLevelDownsample: vi.fn(async (level: number) => {
+      if (level === 0) return 1;
+      if (level === 1) return 2;
+      return 4;
+    }),
+    getPropertyNames: vi.fn(async () => Array.from(props.keys())),
+    getPropertyValue: vi.fn(async (name: string) => props.get(name) ?? null),
+    getAssociatedImageNames: vi.fn(async () => ['macro', 'label']),
+    getAssociatedImageDimensions: vi.fn(async (name: string): Promise<[number, number] | null> => {
+      if (name === 'macro') return [640, 480];
+      if (name === 'label') return [320, 240];
+      return null;
+    }),
+    readAssociatedImage: vi.fn(async (name: string) => {
+      if (name === 'macro') {
+        return { width: 2, height: 2, data: new Uint8ClampedArray(16).fill(255) };
+      }
+      return null;
+    }),
+    readRegion: readRegionMock,
+    close: closeMock,
+  };
+
+  return { handle, readRegionMock, closeMock };
+}
+
+describe('OpenSlideWasmAdapter', () => {
+  it('registers engine openslide-wasm at priority 70', () => {
+    expect(OpenSlideWasmAdapter.engine).toBe('openslide-wasm');
+    expect(OpenSlideWasmAdapter.priority).toBe(70);
+  });
+
+  it('routes dicom-wsi only when crossOriginIsolated is true', async () => {
+    const dicomEntry: DatasetEntry = {
+      id: 'dcm-1',
+      label: 'slide.dcm',
+      kind: 'dicom-wsi',
+      files: [makeVirtualFile('slide.dcm')],
+      priority: 50,
+    };
+
+    const nonIsolated = createOpenSlideWasmAdapter(undefined, () => false);
+    const isolated = createOpenSlideWasmAdapter(undefined, () => true);
+
+    expect(await nonIsolated.canOpen(dicomEntry)).toBe(false);
+    expect(await isolated.canOpen(dicomEntry)).toBe(true);
+  });
+
+  it('throws COI_REQUIRED_FOR_OPENSLIDE when opening .ndpi without COI', async () => {
+    const ndpiFile = makeVirtualFile('scan.ndpi');
+    const entry: DatasetEntry = {
+      id: 'ndpi-1',
+      label: 'scan.ndpi',
+      kind: 'single-slide',
+      primaryFile: ndpiFile,
+      files: [ndpiFile],
+      priority: 70,
+    };
+
+    const adapter = createOpenSlideWasmAdapter(undefined, () => false);
+    expect(await adapter.canOpen(entry)).toBe(true);
+
+    await expect(adapter.open(entry)).rejects.toMatchObject({
+      name: 'SlideLoadError',
+      code: 'COI_REQUIRED_FOR_OPENSLIDE',
+    } satisfies Partial<SlideLoadError>);
+  });
+
+  it('opens MIRAX with companion files, translates tile coords to level-0, extracts MPP & associated images, and closes cleanly', async () => {
+    const { handle, readRegionMock, closeMock } = makeMockHandle();
+    const openFilesMock = vi.fn<OpenSlideBackend['openFiles']>(async () => handle);
+    const disposeMock = vi.fn(async () => {});
+    const backend: OpenSlideBackend = {
+      openFiles: openFilesMock,
+      dispose: disposeMock,
+    };
+
+    const mrxsFile = makeVirtualFile('case01.mrxs');
+    const iniFile = makeVirtualFile('case01/Slidedat.ini');
+    const datFile = makeVirtualFile('case01/Data0000.dat');
+
+    const entry: DatasetEntry = {
+      id: 'mrxs-1',
+      label: 'case01.mrxs',
+      kind: 'mirax',
+      primaryFile: mrxsFile,
+      files: [iniFile, datFile, mrxsFile],
+      priority: 70,
+    };
+
+    const adapter = createOpenSlideWasmAdapter(async () => backend, () => true);
+    expect(await adapter.canOpen(entry)).toBe(true);
+
+    const source = await adapter.open(entry);
+
+    expect(openFilesMock).toHaveBeenCalledTimes(1);
+    const [passedFiles, primaryFileName] = openFilesMock.mock.calls[0] as [File[], string];
+    expect(primaryFileName).toBe('case01.mrxs');
+    expect(passedFiles.map((f) => f.name)).toEqual([
+      'case01.mrxs',
+      'Slidedat.ini',
+      'Data0000.dat',
+    ]);
+
+    expect(source.engine).toBe('openslide-wasm');
+    expect(source.metadata.mppX).toBeCloseTo(0.2425, 6);
+    expect(source.metadata.mppY).toBeCloseTo(0.2428, 6);
+    expect(source.metadata.calibrationSource).toBe('OpenSlide');
+    expect(source.metadata.formatLabel).toContain('MIRAX');
+    expect(source.metadata.properties['openslide.objective-power']).toBe('40');
+    expect(source.metadata.associatedImages).toEqual([
+      { name: 'macro', width: 640, height: 480 },
+      { name: 'label', width: 320, height: 240 },
+    ]);
+
+    const level1 = source.metadata.levels[1];
+    const tile = await source.getTile({ level: 1, col: 2, row: 3 });
+
+    expect(readRegionMock).toHaveBeenCalledWith(
+      Math.round(2 * level1.tileWidth * level1.downsample),
+      Math.round(3 * level1.tileHeight * level1.downsample),
+      1,
+      level1.tileWidth,
+      level1.tileHeight
+    );
+    expect(tile.channels).toBe(4);
+    expect(tile.dtype).toBe('uint8');
+    expect(tile.width).toBe(level1.tileWidth);
+    expect(tile.height).toBe(level1.tileHeight);
+    expect(tile.byteLength).toBe(level1.tileWidth * level1.tileHeight * 4);
+    expect(tile.data).toBeInstanceOf(Uint8Array);
+    const bytes = tile.data as Uint8Array;
+    expect(Array.from(bytes.slice(0, 4))).toEqual([12, 34, 56, 255]);
+
+    await source.close();
+    expect(closeMock).toHaveBeenCalledTimes(1);
+    expect(disposeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('clamps edge tiles and rejects aborted tile requests', async () => {
+    const { handle, readRegionMock } = makeMockHandle();
+    handle.getLevelDimensions = vi.fn(async (level: number): Promise<[number, number]> => {
+      if (level === 0) return [1200, 1000];
+      if (level === 1) return [600, 500];
+      return [300, 250];
+    });
+    const backend: OpenSlideBackend = {
+      openFiles: vi.fn(async () => handle),
+    };
+
+    const svsFile = makeVirtualFile('edge.svs');
+    const adapter = createOpenSlideWasmAdapter(async () => backend, () => true);
+    const source = await adapter.open({
+      id: 'svs-1',
+      label: 'edge.svs',
+      kind: 'single-slide',
+      primaryFile: svsFile,
+      files: [svsFile],
+      priority: 70,
+    });
+
+    const level1 = source.metadata.levels[1];
+    const edgeCol = level1.cols - 1;
+    const edgeRow = level1.rows - 1;
+    const expectedWidth = level1.width - edgeCol * level1.tileWidth;
+    const expectedHeight = level1.height - edgeRow * level1.tileHeight;
+
+    const edgeTile = await source.getTile({ level: 1, col: edgeCol, row: edgeRow });
+    expect(edgeTile.width).toBe(expectedWidth);
+    expect(edgeTile.height).toBe(expectedHeight);
+    expect(readRegionMock).toHaveBeenCalledWith(
+      Math.round(edgeCol * level1.tileWidth * level1.downsample),
+      Math.round(edgeRow * level1.tileHeight * level1.downsample),
+      1,
+      expectedWidth,
+      expectedHeight
+    );
+
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      source.getTile({ level: 0, col: 0, row: 0 }, controller.signal)
+    ).rejects.toMatchObject({
+      name: 'SlideLoadError',
+      code: 'ABORTED',
+    });
+
+    await source.close();
+  });
+});

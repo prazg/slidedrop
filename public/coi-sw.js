@@ -1,0 +1,114 @@
+const CACHE_NAME = 'slidedrop-v1';
+const PRECACHE_URLS = [
+  './',
+  './index.html',
+  './manifest.webmanifest',
+  './icons/icon.svg',
+];
+
+const NULL_BODY_STATUSES = new Set([204, 205, 304]);
+
+function withCoiHeaders(response) {
+  if (!response || response.status === 0 || response.type === 'opaque') {
+    return response;
+  }
+
+  const headers = new Headers(response.headers);
+  headers.set('Cross-Origin-Opener-Policy', 'same-origin');
+  headers.set('Cross-Origin-Embedder-Policy', 'require-corp');
+  headers.set('Cross-Origin-Resource-Policy', 'same-origin');
+
+  const body = NULL_BODY_STATUSES.has(response.status) ? null : response.body;
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function isNavigationOrHtml(request, url) {
+  if (request.mode === 'navigate') return true;
+  if (url.pathname.endsWith('.html') || url.pathname.endsWith('/')) return true;
+  const accept = request.headers.get('accept') || '';
+  return accept.includes('text/html');
+}
+
+function isCacheable(response) {
+  return Boolean(response && response.ok && response.status !== 0 && response.type !== 'opaque');
+}
+
+self.addEventListener('install', (event) => {
+  self.skipWaiting();
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS))
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches
+      .keys()
+      .then((keys) =>
+        Promise.all(
+          keys
+            .filter((key) => key.startsWith('slidedrop-v') && key !== CACHE_NAME)
+            .map((key) => caches.delete(key))
+        )
+      )
+      .then(() => self.clients.claim())
+  );
+});
+
+async function handleNavigationRequest(request) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const response = await fetch(request);
+    if (isCacheable(response)) {
+      await cache.put(request, response.clone());
+    }
+    return withCoiHeaders(response);
+  } catch (err) {
+    const cached =
+      (await cache.match(request)) ||
+      (await cache.match('./index.html')) ||
+      (await cache.match('./'));
+    if (cached) {
+      return withCoiHeaders(cached);
+    }
+    throw err;
+  }
+}
+
+async function handleStaticRequest(request) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(request);
+  if (cached) {
+    return withCoiHeaders(cached);
+  }
+
+  const response = await fetch(request);
+  if (isCacheable(response)) {
+    await cache.put(request, response.clone());
+  }
+  return withCoiHeaders(response);
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+
+  let url;
+  try {
+    url = new URL(request.url);
+  } catch {
+    return;
+  }
+
+  if (url.origin !== self.location.origin) return;
+
+  if (isNavigationOrHtml(request, url)) {
+    event.respondWith(handleNavigationRequest(request));
+  } else {
+    event.respondWith(handleStaticRequest(request));
+  }
+});
