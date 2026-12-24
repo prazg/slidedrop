@@ -305,11 +305,21 @@ function assertNotHugeFlatTiff(
 function assertSupportedSvsCompressions(fileName: string, images: GeoTIFFImage[]): void {
   for (const img of images) {
     const compression = img.fileDirectory.getValue('Compression') as number | undefined;
+    const pi = Number(img.fileDirectory.getValue('PhotometricInterpretation') ?? 0);
     if (!SUPPORTED_COMPRESSIONS.has(compression)) {
       throw new SlideLoadError(
         'FALLBACK_TO_OPENSLIDE',
         `${fileName} uses TIFF compression ${compression}, falling back to OpenSlide.`,
         { hint: 'Requires OpenSlide WASM fallback for unsupported TIFF compression.' }
+      );
+    }
+    if (compression === 33003 && pi === 6 && globalThis.crossOriginIsolated === true) {
+      throw new SlideLoadError(
+        'FALLBACK_TO_OPENSLIDE',
+        `${fileName} uses Aperio YCbCr JP2K (compression 33003); falling back to OpenSlide.`,
+        {
+          hint: 'OpenSlide handles Aperio 33003 YCbCr subsampling accurately when cross-origin isolation is enabled.',
+        }
       );
     }
   }
@@ -570,25 +580,28 @@ export class OmeTiffSlideSource implements SlideSource {
 
     if (this.metadata.renderMode === 'brightfield') {
       const pi = Number(image.fileDirectory.getValue('PhotometricInterpretation') ?? 2);
+      const compression = Number(image.fileDirectory.getValue('Compression') ?? 1);
       const spp = image.getSamplesPerPixel();
 
-      const raster =
-        spp >= 3 && pi === 2
-          ? await image.readRasters({
-              window,
-              samples: [0, 1, 2],
-              interleave: true,
-              width: needsResample ? outWidth : undefined,
-              height: needsResample ? outHeight : undefined,
-              signal,
-            })
-          : await image.readRGB({
-              window,
-              interleave: true,
-              width: needsResample ? outWidth : undefined,
-              height: needsResample ? outHeight : undefined,
-              signal,
-            });
+      // OpenJPEG applies the codestream color transform for Aperio 33003 YCbCr JP2K tiles;
+      // read directly via readRasters when non-COI fallback uses OpenJPEG to avoid double YCbCr conversion.
+      const readDirectRgb = spp >= 3 && (pi === 2 || (compression === 33003 && pi === 6));
+      const raster = readDirectRgb
+        ? await image.readRasters({
+            window,
+            samples: [0, 1, 2],
+            interleave: true,
+            width: needsResample ? outWidth : undefined,
+            height: needsResample ? outHeight : undefined,
+            signal,
+          })
+        : await image.readRGB({
+            window,
+            interleave: true,
+            width: needsResample ? outWidth : undefined,
+            height: needsResample ? outHeight : undefined,
+            signal,
+          });
 
       const data = normalizeTypedArray(raster as unknown as ArrayLike<number> & ArrayBufferView);
       const dtype: PixelDtype =
@@ -1328,10 +1341,7 @@ export const OmeTiffAdapter: SlideSourceAdapter = {
     registerOpenJpegDecoders();
 
     const multiTiffFiles = entry.files.filter((f) => hasAnyExtension(f.name, VISIUM_TIFF_EXTENSIONS));
-    if (
-      (entry.kind === 'xenium-morphology-focus' || entry.kind === 'xenium-run') &&
-      multiTiffFiles.length > 1
-    ) {
+    if (entry.kind === 'xenium-morphology-focus' && multiTiffFiles.length > 1) {
       return openXeniumMorphologyFocus(entry);
     }
 

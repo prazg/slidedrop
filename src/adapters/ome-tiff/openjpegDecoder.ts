@@ -31,7 +31,7 @@ let currentBaseUrl: string | undefined;
 let nextRequestId = 1;
 let nextWorkerIdx = 0;
 
-const workers: Worker[] = [];
+const workers: Array<Worker | null> = [];
 const pending = new Map<number, PendingDecode>();
 
 function getAppBaseUrl(): string {
@@ -51,54 +51,76 @@ function getPoolSize(): number {
   return Math.min(4, Math.max(1, hc || 2));
 }
 
+function evictWorker(workerIndex: number, failedWorker: Worker, error: Error): void {
+  if (workers[workerIndex] === failedWorker) {
+    workers[workerIndex] = null;
+    try {
+      failedWorker.terminate();
+    } catch {
+      // Ignore termination errors on already-dead workers.
+    }
+  }
+  for (const [id, entry] of pending) {
+    if (entry.workerIndex === workerIndex) {
+      pending.delete(id);
+      entry.reject(error);
+    }
+  }
+}
+
+function spawnWorkerAt(workerIndex: number): Worker {
+  const workerUrl = new URL('assets/wasm/openjpeg-worker.js', getAppBaseUrl()).href;
+  // Classic same-origin worker (no { type: 'module' }) so importScripts('./openjpegwasm_decode.js')
+  // works strictly under script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:.
+  const worker = new Worker(workerUrl);
+
+  worker.onmessage = (event: MessageEvent<WorkerDecodeResponse>) => {
+    const msg = event.data;
+    const entry = pending.get(msg.id);
+    if (!entry) return;
+    pending.delete(msg.id);
+    if (msg.ok) {
+      entry.resolve(msg.buffer);
+    } else {
+      entry.reject(new Error(`OpenJPEG decode failed: ${msg.error}`));
+    }
+  };
+
+  worker.onerror = (event) => {
+    evictWorker(workerIndex, worker, new Error(event.message || 'OpenJPEG worker error'));
+  };
+
+  worker.onmessageerror = () => {
+    evictWorker(
+      workerIndex,
+      worker,
+      new Error('OpenJPEG worker message deserialization failed')
+    );
+  };
+
+  workers[workerIndex] = worker;
+  return worker;
+}
+
 function ensureWorker(): { worker: Worker; workerIndex: number } {
   const poolSize = getPoolSize();
+  const emptySlot = workers.indexOf(null);
+  if (emptySlot !== -1) {
+    return { worker: spawnWorkerAt(emptySlot), workerIndex: emptySlot };
+  }
+
   if (workers.length < poolSize) {
     const workerIndex = workers.length;
-    const workerUrl = new URL('assets/wasm/openjpeg-worker.js', getAppBaseUrl()).href;
-    // Classic same-origin worker (no { type: 'module' }) so importScripts('./openjpegwasm_decode.js')
-    // works strictly under script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:.
-    const worker = new Worker(workerUrl);
-
-    worker.onmessage = (event: MessageEvent<WorkerDecodeResponse>) => {
-      const msg = event.data;
-      const entry = pending.get(msg.id);
-      if (!entry) return;
-      pending.delete(msg.id);
-      if (msg.ok) {
-        entry.resolve(msg.buffer);
-      } else {
-        entry.reject(new Error(`OpenJPEG decode failed: ${msg.error}`));
-      }
-    };
-
-    worker.onerror = (event) => {
-      const error = new Error(event.message || 'OpenJPEG worker error');
-      for (const [id, entry] of pending) {
-        if (entry.workerIndex === workerIndex) {
-          pending.delete(id);
-          entry.reject(error);
-        }
-      }
-    };
-
-    worker.onmessageerror = () => {
-      const error = new Error('OpenJPEG worker message deserialization failed');
-      for (const [id, entry] of pending) {
-        if (entry.workerIndex === workerIndex) {
-          pending.delete(id);
-          entry.reject(error);
-        }
-      }
-    };
-
-    workers.push(worker);
-    return { worker, workerIndex };
+    return { worker: spawnWorkerAt(workerIndex), workerIndex };
   }
 
   const workerIndex = nextWorkerIdx % workers.length;
   nextWorkerIdx = (nextWorkerIdx + 1) % workers.length;
-  return { worker: workers[workerIndex], workerIndex };
+  const existing = workers[workerIndex];
+  if (existing) {
+    return { worker: existing, workerIndex };
+  }
+  return { worker: spawnWorkerAt(workerIndex), workerIndex };
 }
 
 function decodeInWorkerPool(encoded: ArrayBufferLike): Promise<ArrayBuffer> {

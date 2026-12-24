@@ -12,6 +12,7 @@ import { SlideLoadError } from '../../src/core/errors';
 import type { DatasetEntry, VirtualFile } from '../../src/core/types';
 import { createVirtualFile } from '../../src/core/vfs';
 import {
+  buildTiff,
   createAkoyaQptiff,
   createFlatHugeTiffHeader,
   createOmeTiffUint16,
@@ -61,6 +62,7 @@ describe('openjpegDecoder', () => {
       onmessage: ((event: MessageEvent) => void) | null = null;
       onerror: ((event: ErrorEvent) => void) | null = null;
       onmessageerror: ((event: MessageEvent) => void) | null = null;
+      terminate = vi.fn();
       constructor(url: string | URL, options?: WorkerOptions) {
         workerCalls.push({ url, options });
       }
@@ -104,6 +106,83 @@ describe('openjpegDecoder', () => {
       expect(postMessageSpy).toHaveBeenCalledTimes(1);
     } finally {
       vi.stubGlobal('Worker', origWorker);
+    }
+  });
+
+  it('terminates and replaces a failed worker slot after onerror', async () => {
+    vi.resetModules();
+    const instances: Array<{
+      terminate: ReturnType<typeof vi.fn>;
+      onerror: ((event: ErrorEvent) => void) | null;
+      onmessage: ((event: MessageEvent) => void) | null;
+    }> = [];
+    let callNum = 0;
+
+    class FlakyMockWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      onmessageerror: ((event: MessageEvent) => void) | null = null;
+      terminate = vi.fn();
+      private readonly idx: number;
+
+      constructor() {
+        this.idx = callNum++;
+        instances.push(this);
+      }
+
+      postMessage(msg: { id: number }) {
+        queueMicrotask(() => {
+          if (this.idx === 0) {
+            this.onerror?.({ message: 'simulated worker crash' } as ErrorEvent);
+          } else {
+            this.onmessage?.({
+              data: {
+                id: msg.id,
+                ok: true,
+                buffer: new Uint8Array([42, 43, 44]).buffer,
+                width: 1,
+                height: 1,
+                componentCount: 3,
+                bitsPerSample: 8,
+              },
+            } as MessageEvent);
+          }
+        });
+      }
+    }
+
+    const origWorker = globalThis.Worker;
+    vi.stubGlobal('Worker', FlakyMockWorker);
+    try {
+      const { getDecoder: freshGetDecoder } = await import('geotiff');
+      const { registerOpenJpegDecoders: freshRegister } = await import(
+        '../../src/adapters/ome-tiff/openjpegDecoder'
+      );
+      freshRegister('https://example.github.io/slidedrop/');
+      const decoder = await freshGetDecoder(34712, {
+        tileWidth: 1,
+        tileHeight: 1,
+        predictor: 1,
+        bitsPerSample: [8, 8, 8],
+        planarConfiguration: 1,
+        samplesPerPixel: 3,
+      });
+
+      await expect(decoder.decodeBlock(new Uint8Array([0xff, 0x4f]).buffer)).rejects.toThrow(
+        'simulated worker crash'
+      );
+      expect(instances).toHaveLength(1);
+      expect(instances[0].terminate).toHaveBeenCalledTimes(1);
+
+      const recovered = await decoder.decodeBlock(new Uint8Array([0xff, 0x4f]).buffer);
+      expect(instances).toHaveLength(2);
+      expect(new Uint8Array(recovered)).toEqual(new Uint8Array([42, 43, 44]));
+    } finally {
+      if (origWorker === undefined) {
+        delete (globalThis as { Worker?: unknown }).Worker;
+      } else {
+        vi.stubGlobal('Worker', origWorker);
+      }
     }
   });
 });
@@ -207,6 +286,98 @@ describe('Tiled pyramidal RGB Aperio .svs', () => {
     await expect(OmeTiffAdapter.open(makeSingleEntry('legacy.svs', vf))).rejects.toMatchObject({
       code: 'FALLBACK_TO_OPENSLIDE',
     });
+  });
+
+  it('routes Aperio 33003 YCbCr JP2K .svs to OpenSlide when COI is enabled, and avoids double YCbCr conversion when non-COI', async () => {
+    const ycbcr33003Svs = buildTiff([
+      {
+        width: 4,
+        height: 4,
+        bitsPerSample: [8, 8, 8],
+        samplesPerPixel: 3,
+        photometric: 6, // YCbCr
+        compression: 33003, // Aperio YCbCr JP2K
+        newSubfileType: 0,
+        imageDescription: 'Aperio Image Library v12.0.0\r\n4x4 [4x4]|AppMag = 20|MPP = 0.5',
+        tileWidth: 4,
+        tileHeight: 4,
+        tiles: [new Uint8Array([0xff, 0x4f, 0xff, 0x51])],
+      },
+    ]);
+
+    const origCoi = Object.getOwnPropertyDescriptor(globalThis, 'crossOriginIsolated');
+    const origWorker = globalThis.Worker;
+
+    // 1. crossOriginIsolated === true -> FALLBACK_TO_OPENSLIDE
+    Object.defineProperty(globalThis, 'crossOriginIsolated', {
+      value: true,
+      configurable: true,
+    });
+    try {
+      const { vf } = makeLazyVirtualFile('aperio_ycbcr.svs', ycbcr33003Svs);
+      await expect(OmeTiffAdapter.open(makeSingleEntry('aperio_ycbcr.svs', vf))).rejects.toMatchObject({
+        code: 'FALLBACK_TO_OPENSLIDE',
+      });
+    } finally {
+      if (origCoi) Object.defineProperty(globalThis, 'crossOriginIsolated', origCoi);
+      else delete (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated;
+    }
+
+    // 2. crossOriginIsolated === false -> OpenJPEG WASM path reads RGB directly (no fromYCbCr double conversion)
+    vi.resetModules();
+    const expectedRgb = new Uint8Array(4 * 4 * 3);
+    for (let i = 0; i < expectedRgb.length; i += 3) {
+      expectedRgb[i] = 200;
+      expectedRgb[i + 1] = 100;
+      expectedRgb[i + 2] = 50;
+    }
+
+    class MockOpenJpegWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      onmessageerror: ((event: MessageEvent) => void) | null = null;
+      terminate = vi.fn();
+      postMessage(msg: { id: number }) {
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              id: msg.id,
+              ok: true,
+              buffer: expectedRgb.slice().buffer,
+              width: 4,
+              height: 4,
+              componentCount: 3,
+              bitsPerSample: 8,
+            },
+          } as MessageEvent);
+        });
+      }
+    }
+
+    Object.defineProperty(globalThis, 'crossOriginIsolated', {
+      value: false,
+      configurable: true,
+    });
+    vi.stubGlobal('Worker', MockOpenJpegWorker);
+    try {
+      const { OmeTiffAdapter: FreshAdapter } = await import(
+        '../../src/adapters/ome-tiff/OmeTiffSlideSource'
+      );
+      const { vf } = makeLazyVirtualFile('aperio_ycbcr.svs', ycbcr33003Svs);
+      const source = await FreshAdapter.open(makeSingleEntry('aperio_ycbcr.svs', vf));
+      const tile = await source.getTile({ level: 0, col: 0, row: 0 });
+      const data = tile.data as Uint8Array;
+      // If geotiff's fromYCbCr ran on [200, 100, 50], R would become 200 + 1.402*(50-128) ≈ 91 instead of 200.
+      expect(data[0]).toBe(200);
+      expect(data[1]).toBe(100);
+      expect(data[2]).toBe(50);
+      await source.close();
+    } finally {
+      if (origCoi) Object.defineProperty(globalThis, 'crossOriginIsolated', origCoi);
+      else delete (globalThis as { crossOriginIsolated?: unknown }).crossOriginIsolated;
+      if (origWorker === undefined) delete (globalThis as { Worker?: unknown }).Worker;
+      else vi.stubGlobal('Worker', origWorker);
+    }
   });
 });
 
@@ -312,6 +483,51 @@ describe('Review Focus #4: Partial multi-file Xenium morphology_focus stitching'
     expect((ch1.data as Uint16Array)[0]).toBe(3333);
     expect(vf0.arrayBufferSpy).not.toHaveBeenCalled();
     expect(vf2.arrayBufferSpy).not.toHaveBeenCalled();
+
+    await source.close();
+  });
+
+  it('opens primaryFile via single-file path for xenium-run even when entry.files contains multiple TIFFs', async () => {
+    const primaryBytes = createOmeTiffUint16({
+      width: 64,
+      height: 64,
+      tileSize: 32,
+      levels: 2,
+      channels: [
+        { name: 'PrimaryCh0', color: 65535 },
+        { name: 'PrimaryCh1', color: 16711935 },
+      ],
+    });
+    const { file0000, file0002 } = createXeniumMorphologyFocusFiles(false);
+
+    const primaryVf = makeLazyVirtualFile('morphology.ome.tif', primaryBytes, 'run/morphology.ome.tif');
+    const sibling0 = makeLazyVirtualFile(
+      'morphology_focus_0000.ome.tif',
+      file0000,
+      'run/morphology_focus/morphology_focus_0000.ome.tif'
+    );
+    const sibling2 = makeLazyVirtualFile(
+      'morphology_focus_0002.ome.tif',
+      file0002,
+      'run/morphology_focus/morphology_focus_0002.ome.tif'
+    );
+
+    const entry: DatasetEntry = {
+      id: 'xenium-run-primary',
+      label: 'xenium_run',
+      kind: 'xenium-run',
+      primaryFile: primaryVf.vf,
+      files: [sibling0.vf, sibling2.vf, primaryVf.vf],
+      priority: 90,
+    };
+
+    const source = await OmeTiffAdapter.open(entry);
+    expect(source.metadata.formatLabel).not.toBe('Xenium morphology_focus OME-TIFF');
+    expect(source.metadata.channels.map((c) => c.name)).toEqual(['PrimaryCh0', 'PrimaryCh1']);
+
+    const ch0 = await source.getTile({ level: 0, col: 0, row: 0, channel: 0 });
+    expect((ch0.data as Uint16Array)[0]).toBe(100);
+    expect(primaryVf.arrayBufferSpy).not.toHaveBeenCalled();
 
     await source.close();
   });
