@@ -182,6 +182,8 @@ export class WebGLTileRenderer {
   private readonly gpuCache = new Map<string, GpuTextureEntry>();
   private gpuBytes = 0;
   private readonly inFlight = new Map<string, AbortController>();
+  private readonly failedTiles = new Set<string>();
+  private lastProtectedKeys = new Set<string>();
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -244,6 +246,8 @@ export class WebGLTileRenderer {
     }
     this.abortAllInFlight();
     this.clearGpuCache();
+    this.failedTiles.clear();
+    this.lastProtectedKeys.clear();
 
     this.source = source;
     this.sortedLevelsAsc = source
@@ -269,6 +273,8 @@ export class WebGLTileRenderer {
     if (this.disposed || z === this.zIndex) return;
     this.generation += 1;
     this.abortAllInFlight();
+    this.failedTiles.clear();
+    this.lastProtectedKeys.clear();
     this.zIndex = z;
   }
 
@@ -301,6 +307,34 @@ export class WebGLTileRenderer {
     const visibleTiles = computeVisibleTiles(this.camera, this.cssWidth, this.cssHeight, targetLevel);
     const wantedKeys = new Set<string>();
     const protectedKeys = new Set<string>();
+    const activeChannels =
+      source.metadata.renderMode === 'fluorescence'
+        ? this.channelConfigs.filter((c) => c.visible && c.opacity > 0)
+        : [];
+    let targetProtectedBytes = 0;
+
+    // Pre-sum cached target-level bytes so iteration order cannot trigger thrash requests
+    if (source.metadata.renderMode === 'brightfield') {
+      for (const { col, row } of visibleTiles) {
+        const key = makeGpuKey(source.id, targetLevel.level, col, row, undefined, this.zIndex, this.tIndex);
+        const entry = this.gpuCache.get(key);
+        if (entry) targetProtectedBytes += entry.byteLength;
+      }
+    } else {
+      const seenTargetKeys = new Set<string>();
+      for (const ch of activeChannels) {
+        for (const { col, row } of visibleTiles) {
+          const key = makeGpuKey(source.id, targetLevel.level, col, row, ch.index, this.zIndex, this.tIndex);
+          if (seenTargetKeys.has(key)) continue;
+          const entry = this.gpuCache.get(key);
+          if (entry) {
+            seenTargetKeys.add(key);
+            targetProtectedBytes += entry.byteLength;
+          }
+        }
+      }
+    }
+    const targetBudgetFull = targetProtectedBytes >= this.maxGpuBytes;
 
     gl.bindVertexArray(this.quadVao);
 
@@ -321,8 +355,10 @@ export class WebGLTileRenderer {
           const rect = this.tileWorldRect(targetLevel, col, row);
           this.drawQuad(this.brightfieldProg, entry.texture, rect, [0, 0, 1, 1]);
         } else {
-          wantedKeys.add(key);
-          this.requestTile(source, targetLevel, col, row, undefined, key);
+          if (!targetBudgetFull && !this.failedTiles.has(key)) {
+            wantedKeys.add(key);
+            this.requestTile(source, targetLevel, col, row, undefined, key);
+          }
           this.drawFallbackAncestors(
             source.id,
             targetLevel,
@@ -340,7 +376,6 @@ export class WebGLTileRenderer {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
 
-      const activeChannels = this.channelConfigs.filter((c) => c.visible && c.opacity > 0);
       for (const ch of activeChannels) {
         for (const { col, row } of visibleTiles) {
           const key = makeGpuKey(source.id, targetLevel.level, col, row, ch.index, this.zIndex, this.tIndex);
@@ -350,8 +385,10 @@ export class WebGLTileRenderer {
             const rect = this.tileWorldRect(targetLevel, col, row);
             this.drawFluorescenceEntry(entry, ch, rect, [0, 0, 1, 1]);
           } else {
-            wantedKeys.add(key);
-            this.requestTile(source, targetLevel, col, row, ch.index, key);
+            if (!targetBudgetFull && !this.failedTiles.has(key)) {
+              wantedKeys.add(key);
+              this.requestTile(source, targetLevel, col, row, ch.index, key);
+            }
             this.drawFallbackAncestors(
               source.id,
               targetLevel,
@@ -369,6 +406,7 @@ export class WebGLTileRenderer {
     }
 
     gl.bindVertexArray(null);
+    this.lastProtectedKeys = protectedKeys;
     this.cancelOffscreenRequests(wantedKeys);
     this.evictIfNeeded(protectedKeys);
   }
@@ -391,6 +429,8 @@ export class WebGLTileRenderer {
     }
     this.abortAllInFlight();
     this.clearGpuCache();
+    this.failedTiles.clear();
+    this.lastProtectedKeys.clear();
 
     const gl = this.gl;
     if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
@@ -522,7 +562,7 @@ export class WebGLTileRenderer {
     channel: number | undefined,
     key: string
   ): void {
-    if (this.inFlight.has(key)) return;
+    if (this.inFlight.has(key) || this.failedTiles.has(key)) return;
 
     const controller = new AbortController();
     const reqGen = this.generation;
@@ -553,11 +593,30 @@ export class WebGLTileRenderer {
         ) {
           return;
         }
-        this.uploadTileTexture(key, tile, source.metadata.renderMode);
-        this.onTilesUpdated?.();
+        if (this.uploadTileTexture(key, tile, source.metadata.renderMode)) {
+          this.onTilesUpdated?.();
+        }
       })
-      .catch(() => {
-        // Aborted or failed fetches are dropped cleanly without crashing the render loop
+      .catch((err: unknown) => {
+        const hasAbortCode =
+          typeof err === 'object' &&
+          err !== null &&
+          'code' in err &&
+          (err as { code?: unknown }).code === 'ABORTED';
+        const isAbort =
+          controller.signal.aborted ||
+          reqGen !== this.generation ||
+          this.disposed ||
+          hasAbortCode ||
+          (err instanceof Error && err.name === 'AbortError');
+        if (
+          !isAbort &&
+          this.source?.id === reqSlideId &&
+          reqZ === this.zIndex &&
+          reqT === this.tIndex
+        ) {
+          this.failedTiles.add(key);
+        }
       })
       .finally(() => {
         if (this.inFlight.get(key) === controller) {
@@ -566,104 +625,131 @@ export class WebGLTileRenderer {
       });
   }
 
-  private uploadTileTexture(
+  private commitGpuTexture(
     key: string,
-    tile: DecodedTile,
-    renderMode: SlideSource['metadata']['renderMode']
-  ): void {
-    const gl = this.gl;
-    const existing = this.gpuCache.get(key);
-    if (existing) {
-      this.touchGpuEntry(key);
-      return;
+    width: number,
+    height: number,
+    byteLength: number,
+    format: GpuTextureFormat,
+    filter: number,
+    upload: (gl: WebGL2RenderingContext) => void
+  ): boolean {
+    if (byteLength > this.maxGpuBytes) {
+      this.failedTiles.add(key);
+      return false;
     }
-
+    const gl = this.gl;
     const texture = gl.createTexture();
-    if (!texture) return;
+    if (!texture) return false;
 
     gl.bindTexture(gl.TEXTURE_2D, texture);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+    upload(gl);
 
+    this.gpuCache.set(key, { texture, width, height, byteLength, format });
+    this.gpuBytes += byteLength;
+    this.evictIfNeeded(this.lastProtectedKeys);
+    return true;
+  }
+
+  private uploadTileTexture(
+    key: string,
+    tile: DecodedTile,
+    renderMode: SlideSource['metadata']['renderMode']
+  ): boolean {
+    const existing = this.gpuCache.get(key);
+    if (existing) {
+      this.touchGpuEntry(key);
+      return false;
+    }
+
+    const gl = this.gl;
     const w = tile.width;
     const h = tile.height;
-    let format: GpuTextureFormat = 'rgba8';
-    let byteLength = w * h * 4;
 
     if (isImageBitmapLike(tile.data)) {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, tile.data);
-      format = 'rgba8';
-      byteLength = w * h * 4;
-    } else if (tile.dtype === 'uint16' && tile.data instanceof Uint16Array) {
-      if (tile.channels === 1) {
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R16UI, w, h, 0, gl.RED_INTEGER, gl.UNSIGNED_SHORT, tile.data);
-        format = 'r16ui';
-        byteLength = w * h * 2;
-      } else {
-        const rgba = new Uint8Array(w * h * 4);
-        const src = tile.data;
-        const ch = tile.channels;
-        for (let i = 0; i < w * h; i++) {
-          const base = i * ch;
-          rgba[i * 4] = src[base] >> 8;
-          rgba[i * 4 + 1] = (ch > 1 ? src[base + 1] : src[base]) >> 8;
-          rgba[i * 4 + 2] = (ch > 2 ? src[base + 2] : src[base]) >> 8;
-          rgba[i * 4 + 3] = ch > 3 ? src[base + 3] >> 8 : 255;
-        }
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-        format = 'rgba8';
-        byteLength = w * h * 4;
+      const bitmap = tile.data;
+      return this.commitGpuTexture(key, w, h, w * h * 4, 'rgba8', gl.LINEAR, (ctx) => {
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA8, ctx.RGBA, ctx.UNSIGNED_BYTE, bitmap);
+      });
+    }
+
+    if (tile.dtype === 'uint16' && tile.data instanceof Uint16Array) {
+      if (tile.channels === 1 && renderMode === 'fluorescence') {
+        const data = tile.data;
+        return this.commitGpuTexture(key, w, h, w * h * 2, 'r16ui', gl.NEAREST, (ctx) => {
+          ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.R16UI, w, h, 0, ctx.RED_INTEGER, ctx.UNSIGNED_SHORT, data);
+        });
       }
-    } else if (tile.dtype === 'float32' && tile.data instanceof Float32Array) {
+      const byteLength = w * h * 4;
+      if (byteLength > this.maxGpuBytes) {
+        this.failedTiles.add(key);
+        return false;
+      }
+      const rgba = new Uint8Array(byteLength);
+      const src = tile.data;
+      const ch = tile.channels;
+      for (let i = 0; i < w * h; i++) {
+        const base = i * ch;
+        rgba[i * 4] = src[base] >> 8;
+        rgba[i * 4 + 1] = (ch > 1 ? src[base + 1] : src[base]) >> 8;
+        rgba[i * 4 + 2] = (ch > 2 ? src[base + 2] : src[base]) >> 8;
+        rgba[i * 4 + 3] = ch > 3 ? src[base + 3] >> 8 : 255;
+      }
+      return this.commitGpuTexture(key, w, h, byteLength, 'rgba8', gl.LINEAR, (ctx) => {
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA8, w, h, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, rgba);
+      });
+    }
+
+    if (tile.dtype === 'float32' && tile.data instanceof Float32Array) {
+      const data = tile.data;
       const filter = this.hasFloatLinear ? gl.LINEAR : gl.NEAREST;
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R32F, w, h, 0, gl.RED, gl.FLOAT, tile.data);
-      format = 'r32f';
-      byteLength = w * h * 4;
-    } else if (tile.data instanceof Uint8Array) {
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      return this.commitGpuTexture(key, w, h, w * h * 4, 'r32f', filter, (ctx) => {
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.R32F, w, h, 0, ctx.RED, ctx.FLOAT, data);
+      });
+    }
+
+    if (tile.data instanceof Uint8Array) {
+      const data = tile.data;
       if (tile.channels === 4) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, tile.data);
-        format = 'rgba8';
-        byteLength = w * h * 4;
-      } else if (tile.channels === 3) {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, w, h, 0, gl.RGB, gl.UNSIGNED_BYTE, tile.data);
-        format = 'rgba8';
-        byteLength = w * h * 3;
-      } else if (renderMode === 'brightfield') {
-        const rgba = new Uint8Array(w * h * 4);
+        return this.commitGpuTexture(key, w, h, w * h * 4, 'rgba8', gl.LINEAR, (ctx) => {
+          ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA8, w, h, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, data);
+        });
+      }
+      if (tile.channels === 3) {
+        return this.commitGpuTexture(key, w, h, w * h * 3, 'rgba8', gl.LINEAR, (ctx) => {
+          ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGB8, w, h, 0, ctx.RGB, ctx.UNSIGNED_BYTE, data);
+        });
+      }
+      if (renderMode === 'brightfield') {
+        const byteLength = w * h * 4;
+        if (byteLength > this.maxGpuBytes) {
+          this.failedTiles.add(key);
+          return false;
+        }
+        const rgba = new Uint8Array(byteLength);
         for (let i = 0; i < w * h; i++) {
-          const v = tile.data[i];
+          const v = data[i];
           rgba[i * 4] = v;
           rgba[i * 4 + 1] = v;
           rgba[i * 4 + 2] = v;
           rgba[i * 4 + 3] = 255;
         }
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
-        format = 'rgba8';
-        byteLength = w * h * 4;
-      } else {
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, w, h, 0, gl.RED, gl.UNSIGNED_BYTE, tile.data);
-        format = 'r8';
-        byteLength = w * h;
+        return this.commitGpuTexture(key, w, h, byteLength, 'rgba8', gl.LINEAR, (ctx) => {
+          ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.RGBA8, w, h, 0, ctx.RGBA, ctx.UNSIGNED_BYTE, rgba);
+        });
       }
-    } else {
-      gl.deleteTexture(texture);
-      return;
+      return this.commitGpuTexture(key, w, h, w * h, 'r8', gl.LINEAR, (ctx) => {
+        ctx.texImage2D(ctx.TEXTURE_2D, 0, ctx.R8, w, h, 0, ctx.RED, ctx.UNSIGNED_BYTE, data);
+      });
     }
 
-    this.gpuCache.set(key, { texture, width: w, height: h, byteLength, format });
-    this.gpuBytes += byteLength;
-    this.evictIfNeeded();
+    this.failedTiles.add(key);
+    return false;
   }
 
   private touchGpuEntry(key: string): GpuTextureEntry | undefined {

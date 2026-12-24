@@ -626,4 +626,185 @@ describe('WebGLTileRenderer', () => {
     expect(mock.uniformValues.get('u_min')?.[0]).toBeCloseTo(-0.5, 6);
     expect(mock.uniformValues.get('u_max')?.[0]).toBeCloseTo(12.5, 6);
   });
+
+  it('skips onTilesUpdated when createTexture fails or data shape is unsupported, and does not infinitely retry permanent fetch failures', async () => {
+    const mock = createMockWebGL2();
+    const cache = createFakeTileCache();
+    const canvas = document.createElement('canvas');
+    const onTilesUpdated = vi.fn();
+    const renderer = new WebGLTileRenderer(canvas, cache, { gl: mock.gl, onTilesUpdated });
+
+    // 1. gl.createTexture() returns null (e.g., WebGL context loss) -> onTilesUpdated NOT called
+    mock.spies.createTexture.mockReturnValueOnce(null as unknown as { id: number });
+    const nullTexSlide = makeSlide('null-tex', 'brightfield', 'uint8', () => Promise.resolve(makeRgbaTile(64)));
+    renderer.resize(64, 64, 1);
+    renderer.setSlide(nullTexSlide);
+    renderer.setCamera({ centerX: 32, centerY: 32, zoom: 1.0, rotationRad: 0 });
+    renderer.render();
+    await flushMicrotasks();
+    expect(onTilesUpdated).not.toHaveBeenCalled();
+    expect(renderer.getGpuStats().textureCount).toBe(0);
+
+    // 2. Unsupported tile data shape -> recorded in failedTiles, no onTilesUpdated, no retry on next render
+    const badGetTile = vi.fn(() =>
+      Promise.resolve({
+        width: 64,
+        height: 64,
+        channels: 1 as const,
+        dtype: 'uint8' as const,
+        data: 'invalid-payload' as unknown as Uint8Array,
+        byteLength: 64 * 64,
+      })
+    );
+    const badSlide = makeSlide('bad-data', 'brightfield', 'uint8', badGetTile);
+    renderer.setSlide(badSlide);
+    renderer.render();
+    await flushMicrotasks();
+    expect(badGetTile).toHaveBeenCalledTimes(1);
+    expect(onTilesUpdated).not.toHaveBeenCalled();
+
+    renderer.render();
+    await flushMicrotasks();
+    expect(badGetTile).toHaveBeenCalledTimes(1);
+
+    // 3. Permanent decode/IO error -> recorded in failedTiles until setZIndex/setSlide clears it
+    const failGetTile = vi.fn(() => Promise.reject(new Error('corrupt tile')));
+    const failSlide = makeSlide('fail-slide', 'brightfield', 'uint8', failGetTile);
+    renderer.setSlide(failSlide);
+    renderer.render();
+    await flushMicrotasks();
+    expect(failGetTile).toHaveBeenCalledTimes(1);
+
+    renderer.render();
+    await flushMicrotasks();
+    expect(failGetTile).toHaveBeenCalledTimes(1);
+
+    // Switching Z clears failedTiles so the new Z-slice fetches cleanly
+    renderer.setZIndex(1);
+    renderer.render();
+    await flushMicrotasks();
+    expect(failGetTile).toHaveBeenCalledTimes(2);
+  });
+
+  it('expands 1-channel uint16 brightfield tiles to RGBA8 instead of uploading integer R16UI', async () => {
+    const mock = createMockWebGL2();
+    const cache = createFakeTileCache();
+    const canvas = document.createElement('canvas');
+    const renderer = new WebGLTileRenderer(canvas, cache, { gl: mock.gl });
+
+    const data = new Uint16Array(64 * 64);
+    data.fill(0xab00); // >> 8 = 0xab (171)
+    const bf16Slide = makeSlide('bf16', 'brightfield', 'uint16', () =>
+      Promise.resolve({
+        width: 64,
+        height: 64,
+        channels: 1,
+        dtype: 'uint16',
+        data,
+        byteLength: data.byteLength,
+      })
+    );
+
+    renderer.resize(128, 128, 1);
+    renderer.setSlide(bf16Slide);
+    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 0.5, rotationRad: 0 });
+    renderer.render();
+    await flushMicrotasks();
+
+    expect(mock.uploads.length).toBe(1);
+    expect(mock.uploads[0].internalFormat).toBe(mock.spies.RGBA8);
+    expect(mock.uploads[0].format).toBe(mock.spies.RGBA);
+    expect(mock.uploads[0].type).toBe(mock.spies.UNSIGNED_BYTE);
+    expect(renderer.getGpuStats().gpuBytes).toBe(64 * 64 * 4);
+  });
+
+  it('protects active parent fallback tiles during async upload eviction and stops thrashing when working set fills maxGpuBytes', async () => {
+    const mock = createMockWebGL2();
+    const cache = createFakeTileCache();
+    const canvas = document.createElement('canvas');
+    const tileBytes = 64 * 64 * 4;
+    const maxGpuBytes = tileBytes * 3;
+    const renderer = new WebGLTileRenderer(canvas, cache, { gl: mock.gl, maxGpuBytes });
+
+    const deferredL0 = new Map<string, ReturnType<typeof makeDeferred<DecodedTile>>>();
+    const getTile = vi.fn((req: TileRequest) => {
+      if (req.level === 1) {
+        return Promise.resolve(makeRgbaTile(64));
+      }
+      const d = makeDeferred<DecodedTile>();
+      deferredL0.set(`${req.col}:${req.row}`, d);
+      return d.promise;
+    });
+    const slide = makeSlide('protect-parent', 'brightfield', 'uint8', getTile);
+
+    // 1. Cache parent level-1 tile (tex #1)
+    renderer.resize(128, 128, 1);
+    renderer.setSlide(slide);
+    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 0.5, rotationRad: 0 });
+    renderer.render();
+    await flushMicrotasks();
+    const parentTex = mock.spies.createTexture.mock.results[0].value as object;
+
+    // 2. Zoom to level-0 where parent is drawn as fallback -> lastProtectedKeys = { parent }
+    renderer.setCamera({ centerX: 64, centerY: 64, zoom: 1.0, rotationRad: 0 });
+    renderer.render();
+    expect(deferredL0.size).toBe(4);
+
+    // Resolve first 3 child tiles: cache reaches [parent, C0, C1, C2] (4 > 3).
+    // Parent is in lastProtectedKeys so C0 (oldest non-protected) must be evicted instead of parent.
+    deferredL0.get('0:0')?.resolve(makeRgbaTile(64));
+    await flushMicrotasks();
+    const child0Tex = mock.spies.createTexture.mock.results[1].value as object;
+    deferredL0.get('1:0')?.resolve(makeRgbaTile(64));
+    await flushMicrotasks();
+    deferredL0.get('0:1')?.resolve(makeRgbaTile(64));
+    await flushMicrotasks();
+
+    expect(mock.deletedTextures).toContain(child0Tex);
+    expect(mock.deletedTextures).not.toContain(parentTex);
+    expect(renderer.getGpuStats().gpuBytes).toBeLessThanOrEqual(maxGpuBytes);
+
+    // 3. Working-set thrash guard: when 3 target-level tiles fill maxGpuBytes (3 * tileBytes),
+    // rendering with a 4th missing target tile must NOT request new fetches in a thrash loop.
+    const smallMax = tileBytes * 2;
+    const thrashMock = createMockWebGL2();
+    const thrashGetTile = vi.fn(() => Promise.resolve(makeRgbaTile(64)));
+    const thrashRenderer = new WebGLTileRenderer(canvas, createFakeTileCache(), {
+      gl: thrashMock.gl,
+      maxGpuBytes: smallMax,
+    });
+    const thrashSlide = makeSlide('thrash-slide', 'brightfield', 'uint8', thrashGetTile);
+    thrashRenderer.resize(128, 128, 1);
+    thrashRenderer.setSlide(thrashSlide);
+    thrashRenderer.setCamera({ centerX: 64, centerY: 64, zoom: 1.0, rotationRad: 0 });
+    thrashRenderer.render();
+    await flushMicrotasks();
+    const callsAfterInitial = thrashGetTile.mock.calls.length;
+    expect(thrashRenderer.getGpuStats().gpuBytes).toBe(smallMax);
+
+    // Subsequent render sees 2 cached target tiles filling smallMax -> zero new requests
+    thrashRenderer.render();
+    await flushMicrotasks();
+    expect(thrashGetTile.mock.calls.length).toBe(callsAfterInitial);
+
+    // Single tile exceeding maxGpuBytes is rejected without allocating a GPU texture or retrying
+    const tinyMock = createMockWebGL2();
+    const tinyGetTile = vi.fn(() => Promise.resolve(makeRgbaTile(64)));
+    const tinyOnUpdated = vi.fn();
+    const tinyRenderer = new WebGLTileRenderer(canvas, createFakeTileCache(), {
+      gl: tinyMock.gl,
+      maxGpuBytes: 1024,
+      onTilesUpdated: tinyOnUpdated,
+    });
+    tinyRenderer.resize(64, 64, 1);
+    tinyRenderer.setSlide(makeSlide('oversized-tile', 'brightfield', 'uint8', tinyGetTile));
+    tinyRenderer.setCamera({ centerX: 32, centerY: 32, zoom: 1.0, rotationRad: 0 });
+    tinyRenderer.render();
+    await flushMicrotasks();
+    expect(tinyMock.spies.createTexture).not.toHaveBeenCalled();
+    expect(tinyOnUpdated).not.toHaveBeenCalled();
+    tinyRenderer.render();
+    await flushMicrotasks();
+    expect(tinyGetTile).toHaveBeenCalledTimes(1);
+  });
 });
