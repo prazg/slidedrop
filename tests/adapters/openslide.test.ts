@@ -250,4 +250,115 @@ describe('OpenSlideWasmAdapter', () => {
 
     await source.close();
   });
+
+  it('forwards AbortSignal to handle.readRegion and maps mid-queue AbortError to SlideLoadError ABORTED', async () => {
+    const { handle, readRegionMock } = makeMockHandle();
+    const backend: OpenSlideBackend = {
+      openFiles: vi.fn(async () => handle),
+    };
+    const svsFile = makeVirtualFile('signal.svs');
+    const adapter = createOpenSlideWasmAdapter(async () => backend, () => true);
+    const source = await adapter.open({
+      id: 'svs-sig',
+      label: 'signal.svs',
+      kind: 'single-slide',
+      primaryFile: svsFile,
+      files: [svsFile],
+      priority: 70,
+    });
+
+    const controller = new AbortController();
+    await source.getTile({ level: 0, col: 1, row: 2 }, controller.signal);
+    const level0 = source.metadata.levels[0];
+    expect(readRegionMock).toHaveBeenCalledWith(
+      1 * level0.tileWidth,
+      2 * level0.tileHeight,
+      0,
+      level0.tileWidth,
+      level0.tileHeight,
+      controller.signal
+    );
+
+    const abortErr = new Error('cancelled');
+    abortErr.name = 'AbortError';
+    readRegionMock.mockRejectedValueOnce(abortErr);
+
+    const midController = new AbortController();
+    await expect(
+      source.getTile({ level: 0, col: 0, row: 0 }, midController.signal)
+    ).rejects.toMatchObject({
+      name: 'SlideLoadError',
+      code: 'ABORTED',
+    });
+
+    await source.close();
+  });
+
+  it('prefers embedded thumbnail associated image and never reads a 16384x16384 single-level plane whole', async () => {
+    // 1. Embedded 'thumbnail' associated image short-circuits readRegion.
+    const { handle: thumbHandle, readRegionMock: thumbReadRegion } = makeMockHandle();
+    thumbHandle.getAssociatedImageNames = vi.fn(async () => ['thumbnail', 'macro']);
+    thumbHandle.readAssociatedImage = vi.fn(async (name: string) => {
+      if (name === 'thumbnail') {
+        return { width: 4, height: 3, data: new Uint8ClampedArray(4 * 3 * 4).fill(128) };
+      }
+      return null;
+    });
+
+    const svsFile = makeVirtualFile('thumb.svs');
+    const adapterWithThumb = createOpenSlideWasmAdapter(
+      async () => ({ openFiles: vi.fn(async () => thumbHandle) }),
+      () => true
+    );
+    const thumbSource = await adapterWithThumb.open({
+      id: 'svs-thumb',
+      label: 'thumb.svs',
+      kind: 'single-slide',
+      primaryFile: svsFile,
+      files: [svsFile],
+      priority: 70,
+    });
+
+    const embedded = await thumbSource.getThumbnail(512);
+    expect(thumbReadRegion).not.toHaveBeenCalled();
+    expect(embedded).not.toBeNull();
+    if (embedded && 'width' in embedded && 'byteLength' in embedded) {
+      expect(embedded.width).toBe(4);
+      expect(embedded.height).toBe(3);
+      expect(embedded.byteLength).toBe(4 * 3 * 4);
+    }
+    await thumbSource.close();
+
+    // 2. Massive 16384x16384 single-level slide with no embedded thumbnail reads a capped centered region.
+    const { handle: hugeHandle, readRegionMock: hugeReadRegion } = makeMockHandle();
+    hugeHandle.getLevelCount = vi.fn(async () => 1);
+    hugeHandle.getLevelDimensions = vi.fn(async (): Promise<[number, number]> => [16384, 16384]);
+    hugeHandle.getLevelDownsample = vi.fn(async () => 1);
+    hugeHandle.getAssociatedImageNames = vi.fn(async () => []);
+
+    const hugeFile = makeVirtualFile('huge.svs');
+    const adapterHuge = createOpenSlideWasmAdapter(
+      async () => ({ openFiles: vi.fn(async () => hugeHandle) }),
+      () => true
+    );
+    const hugeSource = await adapterHuge.open({
+      id: 'svs-huge',
+      label: 'huge.svs',
+      kind: 'single-slide',
+      primaryFile: hugeFile,
+      files: [hugeFile],
+      priority: 70,
+    });
+
+    const capped = await hugeSource.getThumbnail(512);
+    expect(hugeReadRegion).toHaveBeenCalledTimes(1);
+    expect(hugeReadRegion).toHaveBeenCalledWith(7936, 7936, 0, 512, 512);
+    expect(capped).not.toBeNull();
+    if (capped && 'width' in capped && 'byteLength' in capped) {
+      expect(capped.width).toBe(512);
+      expect(capped.height).toBe(512);
+      expect(capped.byteLength).toBe(512 * 512 * 4);
+    }
+    await hugeSource.close();
+  });
 });

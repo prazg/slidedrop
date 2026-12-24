@@ -27,6 +27,7 @@ const OPENSLIDE_NON_DICOM_EXTENSIONS = new Set<string>(
 );
 
 const DEFAULT_TILE_SIZE = 512;
+const MAX_THUMBNAIL_SOURCE_DIM = 2048;
 
 export interface OpenSlideHandle {
   getLevelCount(): Promise<number>;
@@ -44,7 +45,8 @@ export interface OpenSlideHandle {
     y: number,
     level: number,
     width: number,
-    height: number
+    height: number,
+    signal?: AbortSignal
   ): Promise<Uint8ClampedArray | Uint8Array>;
   close(): Promise<void>;
 }
@@ -133,7 +135,14 @@ function wrapNativeSlide(slide: {
   associatedImageNames: readonly string[];
   getAssociatedImageDimensions(name: string): Promise<{ width: number; height: number }>;
   readAssociatedImage(name: string): Promise<ImageData>;
-  readRegion(x: number, y: number, level: number, width: number, height: number): Promise<ImageData>;
+  readRegion(
+    x: number,
+    y: number,
+    level: number,
+    width: number,
+    height: number,
+    options?: { signal?: AbortSignal }
+  ): Promise<ImageData>;
   close(): Promise<void>;
 }): OpenSlideHandle {
   return {
@@ -164,8 +173,22 @@ function wrapNativeSlide(slide: {
       const img = await slide.readAssociatedImage(name);
       return { width: img.width, height: img.height, data: img.data };
     },
-    async readRegion(x: number, y: number, level: number, width: number, height: number) {
-      const img = await slide.readRegion(x, y, level, width, height);
+    async readRegion(
+      x: number,
+      y: number,
+      level: number,
+      width: number,
+      height: number,
+      signal?: AbortSignal
+    ) {
+      const img = await slide.readRegion(
+        x,
+        y,
+        level,
+        width,
+        height,
+        signal ? { signal } : undefined
+      );
       return img.data;
     },
     async close() {
@@ -346,7 +369,9 @@ export class OpenSlideWasmSlideSource implements SlideSource {
 
     let raw: Uint8ClampedArray | Uint8Array;
     try {
-      raw = await this.handle.readRegion(x0, y0, req.level, width, height);
+      raw = signal
+        ? await this.handle.readRegion(x0, y0, req.level, width, height, signal)
+        : await this.handle.readRegion(x0, y0, req.level, width, height);
     } catch (err) {
       if (
         signal?.aborted ||
@@ -381,14 +406,57 @@ export class OpenSlideWasmSlideSource implements SlideSource {
       return null;
     }
 
+    const cappedMaxDim = Math.max(1, Math.floor(maxDim));
+
+    if (this.metadata.associatedImages.some((img) => img.name === 'thumbnail')) {
+      try {
+        const assoc = await this.handle.readAssociatedImage('thumbnail');
+        if (assoc) {
+          const data = toUint8Array(assoc.data);
+          return {
+            width: assoc.width,
+            height: assoc.height,
+            channels: 4,
+            dtype: 'uint8',
+            data,
+            byteLength: data.byteLength,
+          };
+        }
+      } catch {
+        // Fall through to bounded pyramid read if embedded thumbnail cannot be decoded.
+      }
+    }
+
     let chosen = this.metadata.levels[this.metadata.levels.length - 1];
     for (let i = this.metadata.levels.length - 1; i >= 0; i--) {
       const candidate = this.metadata.levels[i];
-      if (Math.max(candidate.width, candidate.height) <= maxDim) {
+      if (Math.max(candidate.width, candidate.height) <= cappedMaxDim) {
         chosen = candidate;
       } else {
         break;
       }
+    }
+
+    if (
+      chosen.width > MAX_THUMBNAIL_SOURCE_DIM ||
+      chosen.height > MAX_THUMBNAIL_SOURCE_DIM
+    ) {
+      const width = Math.min(cappedMaxDim, chosen.width);
+      const height = Math.min(cappedMaxDim, chosen.height);
+      const xL = Math.floor((chosen.width - width) / 2);
+      const yL = Math.floor((chosen.height - height) / 2);
+      const x0 = Math.round(xL * chosen.downsample);
+      const y0 = Math.round(yL * chosen.downsample);
+      const raw = await this.handle.readRegion(x0, y0, chosen.level, width, height);
+      const data = toUint8Array(raw);
+      return {
+        width,
+        height,
+        channels: 4,
+        dtype: 'uint8',
+        data,
+        byteLength: data.byteLength,
+      };
     }
 
     const raw = await this.handle.readRegion(0, 0, chosen.level, chosen.width, chosen.height);

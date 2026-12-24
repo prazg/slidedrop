@@ -34,7 +34,16 @@ function isNavigationOrHtml(request, url) {
 }
 
 function isCacheable(response) {
-  return Boolean(response && response.ok && response.status !== 0 && response.type !== 'opaque');
+  return Boolean(response && response.status === 200 && response.type !== 'opaque');
+}
+
+async function safeCachePut(cache, request, response) {
+  if (!isCacheable(response)) return;
+  try {
+    await cache.put(request, response.clone());
+  } catch {
+    // Never let cache write errors (e.g. quota exhaustion) break live responses.
+  }
 }
 
 self.addEventListener('install', (event) => {
@@ -63,9 +72,7 @@ async function handleNavigationRequest(request) {
   const cache = await caches.open(CACHE_NAME);
   try {
     const response = await fetch(request);
-    if (isCacheable(response)) {
-      await cache.put(request, response.clone());
-    }
+    await safeCachePut(cache, request, response);
     return withCoiHeaders(response);
   } catch (err) {
     const cached =
@@ -87,9 +94,7 @@ async function handleStaticRequest(request) {
   }
 
   const response = await fetch(request);
-  if (isCacheable(response)) {
-    await cache.put(request, response.clone());
-  }
+  await safeCachePut(cache, request, response);
   return withCoiHeaders(response);
 }
 

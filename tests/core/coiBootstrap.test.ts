@@ -383,6 +383,84 @@ describe('public/coi-sw.js and manifest.webmanifest', () => {
     expect(result).toBe(opaqueResponse);
   });
 
+  it('does not cache 206 or 204 responses and still returns live responses if cache.put rejects', async () => {
+    const { handlers, fakeCache, fetchMock } = loadServiceWorkerHarness();
+
+    fetchMock.mockResolvedValueOnce(
+      new Response('partial', {
+        status: 206,
+        headers: { 'Content-Type': 'application/octet-stream' },
+      })
+    );
+    let partialPromise: Promise<Response> | undefined;
+    handlers.get('fetch')?.({
+      request: new Request('https://slidedrop.local/assets/slide.bin', { method: 'GET' }),
+      respondWith: (p: Promise<Response>) => {
+        partialPromise = p;
+      },
+    });
+    const partialRes = await partialPromise;
+    expect(partialRes?.status).toBe(206);
+    expect(partialRes?.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(fakeCache.put).not.toHaveBeenCalled();
+
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    let noContentPromise: Promise<Response> | undefined;
+    handlers.get('fetch')?.({
+      request: new Request('https://slidedrop.local/assets/ping', { method: 'GET' }),
+      respondWith: (p: Promise<Response>) => {
+        noContentPromise = p;
+      },
+    });
+    const noContentRes = await noContentPromise;
+    expect(noContentRes?.status).toBe(204);
+    expect(noContentRes?.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+    expect(fakeCache.put).not.toHaveBeenCalled();
+
+    fakeCache.put.mockRejectedValueOnce(new DOMException('Quota exceeded', 'QuotaExceededError'));
+    fetchMock.mockResolvedValueOnce(
+      new Response('wasm-bytes', {
+        status: 200,
+        headers: { 'Content-Type': 'application/wasm' },
+      })
+    );
+    let staticPromise: Promise<Response> | undefined;
+    handlers.get('fetch')?.({
+      request: new Request('https://slidedrop.local/assets/openslide/openslide.wasm', {
+        method: 'GET',
+      }),
+      respondWith: (p: Promise<Response>) => {
+        staticPromise = p;
+      },
+    });
+    const staticRes = await staticPromise;
+    expect(staticRes?.status).toBe(200);
+    expect(staticRes?.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
+    expect(await staticRes?.text()).toBe('wasm-bytes');
+
+    fakeCache.put.mockRejectedValueOnce(new DOMException('Quota exceeded', 'QuotaExceededError'));
+    fetchMock.mockResolvedValueOnce(
+      new Response('<!doctype html><title>ok</title>', {
+        status: 200,
+        headers: { 'Content-Type': 'text/html' },
+      })
+    );
+    let navPromise: Promise<Response> | undefined;
+    handlers.get('fetch')?.({
+      request: new Request('https://slidedrop.local/index.html', {
+        method: 'GET',
+        headers: { Accept: 'text/html' },
+      }),
+      respondWith: (p: Promise<Response>) => {
+        navPromise = p;
+      },
+    });
+    const navRes = await navPromise;
+    expect(navRes?.status).toBe(200);
+    expect(navRes?.headers.get('Cross-Origin-Embedder-Policy')).toBe('require-corp');
+    expect(await navRes?.text()).toContain('<title>ok</title>');
+  });
+
   it('serves cached HTML fallback when navigation fetch fails offline and ships valid manifest & icon', async () => {
     const { handlers, store, fetchMock } = loadServiceWorkerHarness();
     store.set(
