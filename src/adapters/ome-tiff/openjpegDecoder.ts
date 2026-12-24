@@ -35,14 +35,15 @@ const workers: Worker[] = [];
 const pending = new Map<number, PendingDecode>();
 
 function getAppBaseUrl(): string {
-  if (currentBaseUrl) return currentBaseUrl;
-  if (typeof document !== 'undefined' && document.baseURI) {
-    return new URL('.', document.baseURI).href;
-  }
-  if (typeof location !== 'undefined' && location.href) {
-    return new URL('.', location.href).href;
-  }
-  return './';
+  const originBase =
+    typeof document !== 'undefined' && document.baseURI
+      ? new URL('.', document.baseURI).href
+      : typeof location !== 'undefined' && location.href
+        ? new URL('.', location.href).href
+        : 'http://localhost/';
+  if (!currentBaseUrl) return originBase;
+  const resolved = new URL(currentBaseUrl, originBase).href;
+  return resolved.endsWith('/') ? resolved : `${resolved}/`;
 }
 
 function getPoolSize(): number {
@@ -54,9 +55,10 @@ function ensureWorker(): { worker: Worker; workerIndex: number } {
   const poolSize = getPoolSize();
   if (workers.length < poolSize) {
     const workerIndex = workers.length;
-    const worker = new Worker(new URL('./openjpeg.worker.ts', import.meta.url), {
-      type: 'module',
-    });
+    const workerUrl = new URL('assets/wasm/openjpeg-worker.js', getAppBaseUrl()).href;
+    // Classic same-origin worker (no { type: 'module' }) so importScripts('./openjpegwasm_decode.js')
+    // works strictly under script-src 'self' 'wasm-unsafe-eval'; worker-src 'self' blob:.
+    const worker = new Worker(workerUrl);
 
     worker.onmessage = (event: MessageEvent<WorkerDecodeResponse>) => {
       const msg = event.data;
@@ -120,7 +122,6 @@ function decodeInWorkerPool(encoded: ArrayBufferLike): Promise<ArrayBuffer> {
         id,
         type: 'decode',
         buffer: copy.buffer,
-        baseUrl: getAppBaseUrl(),
       },
       [copy.buffer]
     );

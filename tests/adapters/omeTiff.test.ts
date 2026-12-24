@@ -3,6 +3,7 @@ import {
   MAX_FLAT_TIFF_DIM,
   OmeTiffAdapter,
 } from '../../src/adapters/ome-tiff/OmeTiffSlideSource';
+import { getDecoder } from 'geotiff';
 import {
   JP2K_TIFF_COMPRESSIONS,
   registerOpenJpegDecoders,
@@ -50,6 +51,60 @@ describe('openjpegDecoder', () => {
   it('exposes JP2K compression codes and registers safely in Node/jsdom without Worker', () => {
     expect(JP2K_TIFF_COMPRESSIONS).toEqual([33003, 33005, 34712]);
     expect(() => registerOpenJpegDecoders('./')).not.toThrow();
+  });
+
+  it('spawns a classic same-origin worker at assets/wasm/openjpeg-worker.js (no module or blob URL)', async () => {
+    const workerCalls: Array<{ url: string | URL; options?: WorkerOptions }> = [];
+    const postMessageSpy = vi.fn();
+
+    class MockWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      onmessageerror: ((event: MessageEvent) => void) | null = null;
+      constructor(url: string | URL, options?: WorkerOptions) {
+        workerCalls.push({ url, options });
+      }
+      postMessage(msg: { id: number }, transfer?: Transferable[]) {
+        postMessageSpy(msg, transfer);
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: {
+              id: msg.id,
+              ok: true,
+              buffer: new Uint8Array([10, 20, 30]).buffer,
+              width: 1,
+              height: 1,
+              componentCount: 3,
+              bitsPerSample: 8,
+            },
+          } as MessageEvent);
+        });
+      }
+    }
+
+    const origWorker = globalThis.Worker;
+    vi.stubGlobal('Worker', MockWorker);
+    try {
+      registerOpenJpegDecoders('https://example.github.io/slidedrop/');
+      const decoder = await getDecoder(34712, {
+        tileWidth: 1,
+        tileHeight: 1,
+        predictor: 1,
+        bitsPerSample: [8, 8, 8],
+        planarConfiguration: 1,
+        samplesPerPixel: 3,
+      });
+      const out = await decoder.decodeBlock(new Uint8Array([0xff, 0x4f]).buffer);
+      expect(new Uint8Array(out)).toEqual(new Uint8Array([10, 20, 30]));
+      expect(workerCalls).toHaveLength(1);
+      expect(String(workerCalls[0].url)).toBe(
+        'https://example.github.io/slidedrop/assets/wasm/openjpeg-worker.js'
+      );
+      expect(workerCalls[0].options).toBeUndefined();
+      expect(postMessageSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.stubGlobal('Worker', origWorker);
+    }
   });
 });
 
