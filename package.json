@@ -12,7 +12,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:real-slides": "node scripts/test-real-slides.mjs"
   },
   "dependencies": {
     "@computationalpathologygroup/openslide-js": "^1.0.0-beta.4",
