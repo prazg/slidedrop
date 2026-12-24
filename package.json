@@ -1,0 +1,44 @@
+{
+  "name": "slidedrop",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "description": "100% client-side local WSI, Xenium, Spatial Transcriptomics, and pathology viewer",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@computationalpathologygroup/openslide-js": "^1.0.0-beta.4",
+    "@cornerstonejs/codec-openjpeg": "^1.3.6",
+    "dicom-parser": "^1.8.21",
+    "fzstd": "^0.1.1",
+    "geotiff": "^3.0.5",
+    "lucide-react": "^1.96.0",
+    "numcodecs": "^0.3.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "zarrita": "^0.7.7"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^18.3.33",
+    "@types/react-dom": "^18.3.7",
+    "@vitejs/plugin-react": "^6.4.0",
+    "jsdom": "^31.3.0",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.6",
+    "vite-plugin-static-copy": "^4.1.1",
+    "vitest": "^5.1.2"
+  }
+}
