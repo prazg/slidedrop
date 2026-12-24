@@ -1,0 +1,8 @@
+node_modules/
+dist/
+.superpowers/
+.worktrees/
+.cache/
+playwright-report/
+test-results/
+*.local
