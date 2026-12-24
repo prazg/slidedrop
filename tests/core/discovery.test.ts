@@ -364,4 +364,75 @@ describe('discoverDatasets', () => {
       expect(u.conversionHint.length).toBeGreaterThan(0);
     }
   });
+
+  it('resolves .zattrs and chunk paths via getFileByRelativePath on nested non-lazy OME-Zarr drops', async () => {
+    const zattrsFile = makeTextFile(
+      'parent/sample.ome.zarr/.zattrs',
+      JSON.stringify({ multiscales: [{ version: '0.4', datasets: [] }] })
+    );
+    const chunkFile = makeBinaryFile('parent/sample.ome.zarr/0/0/0', 8);
+
+    const result = await discoverDatasets({
+      files: [zattrsFile, chunkFile],
+      directories: [],
+    });
+
+    expect(result.datasets).toHaveLength(1);
+    const ds = result.datasets[0];
+    expect(ds.kind).toBe('ome-zarr');
+    expect(ds.directory).toBeDefined();
+    expect(ds.directory?.name).toBe('sample.ome.zarr');
+    expect(ds.directory?.path).toBe('parent/sample.ome.zarr');
+    expect(await ds.directory?.getFileByRelativePath('.zattrs')).toBe(zattrsFile);
+    expect(await ds.directory?.getFileByRelativePath('0/0/0')).toBe(chunkFile);
+    expect(await ds.directory?.getFileByRelativePath('/0\\0/0')).toBe(chunkFile);
+    expect(await ds.directory?.getFileByRelativePath('parent/sample.ome.zarr/.zattrs')).toBe(
+      zattrsFile
+    );
+    expect(await ds.directory?.getFileByRelativePath('missing/chunk')).toBeUndefined();
+  });
+
+  it('does not steal nested Visium PNGs, Hamamatsu JPEGs, or QC plot PNGs during Xenium discovery', async () => {
+    const result = await discoverDatasets({
+      files: [
+        makeTextFile(
+          'bundle/experiment.xenium',
+          JSON.stringify({ run_name: 'Xenium_Bundle', pixel_size: 0.2125 })
+        ),
+        makeBinaryFile('bundle/morphology.ome.tif'),
+        makeBinaryFile('bundle/he_direct.ome.tif'),
+        makeBinaryFile('bundle/qc_plots/summary_qc.png'),
+        makeTextFile(
+          'bundle/sub/spatial/scalefactors_json.json',
+          JSON.stringify({ tissue_hires_scalef: 0.1 })
+        ),
+        makeBinaryFile('bundle/sub/spatial/tissue_hires_image.png'),
+        makeBinaryFile('bundle/sub/spatial/tissue_lowres_image.png'),
+        makeBinaryFile('bundle/hamamatsu/tumor.vms'),
+        makeBinaryFile('bundle/hamamatsu/tumor_macro.jpg'),
+      ],
+      directories: [],
+    });
+
+    const directSlide = result.datasets.find((d) => d.primaryFile?.name === 'he_direct.ome.tif');
+    expect(directSlide).toMatchObject({ kind: 'single-slide', priority: 75, group: 'Xenium_Bundle' });
+
+    const visiumHires = result.datasets.find(
+      (d) => d.primaryFile?.name === 'tissue_hires_image.png'
+    );
+    expect(visiumHires).toMatchObject({ kind: 'visium-run', priority: 70 });
+
+    const visiumLowres = result.datasets.find(
+      (d) => d.primaryFile?.name === 'tissue_lowres_image.png'
+    );
+    expect(visiumLowres).toMatchObject({ kind: 'visium-run', priority: 60 });
+
+    const vms = result.datasets.find((d) => d.kind === 'hamamatsu-vms');
+    expect(vms).toBeDefined();
+    expect(vms?.files.map((f) => f.name).sort()).toEqual(['tumor.vms', 'tumor_macro.jpg']);
+
+    const qcPlot = result.datasets.find((d) => d.primaryFile?.name === 'summary_qc.png');
+    expect(qcPlot).toMatchObject({ kind: 'single-slide', priority: 50 });
+    expect(qcPlot?.group).toBeUndefined();
+  });
 });

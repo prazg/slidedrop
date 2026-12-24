@@ -6,7 +6,7 @@ import type {
   VirtualDirectory,
   VirtualFile,
 } from './types';
-import { createVirtualDirectoryFromFiles, normalizePath } from './vfs';
+import { normalizePath } from './vfs';
 
 export interface DiscoveryResult {
   datasets: DatasetEntry[];
@@ -218,6 +218,38 @@ function sortAndCheckFocusFiles(
   return sorted.map((e) => e.file);
 }
 
+function createScopedVirtualDirectory(
+  name: string,
+  rootPath: string,
+  files: VirtualFile[]
+): VirtualDirectory {
+  const normRoot = normalizePath(rootPath);
+  const index = new Map<string, VirtualFile>();
+  for (const file of files) {
+    index.set(normalizePath(file.path), file);
+  }
+
+  return {
+    name,
+    path: normRoot,
+    isLazyHandle: false,
+    async listFiles(): Promise<VirtualFile[]> {
+      return [...files];
+    },
+    async getFileByRelativePath(relPath: string): Promise<VirtualFile | undefined> {
+      const normalized = normalizePath(relPath);
+      if (!normalized) return undefined;
+
+      if (normRoot) {
+        const joined = index.get(`${normRoot}/${normalized}`);
+        if (joined) return joined;
+      }
+
+      return index.get(normalized);
+    },
+  };
+}
+
 /**
  * Inspects a lazy `VirtualDirectory` handle using ONLY direct metadata lookups
  * (never calling `listFiles()`). Returns true when the handle is an OME-Zarr / NGFF root.
@@ -377,7 +409,7 @@ export async function discoverDatasets(input: {
       label,
       kind: 'ome-zarr',
       files: groupFiles,
-      directory: matchedDir ?? createVirtualDirectoryFromFiles(label, groupFiles),
+      directory: matchedDir ?? createScopedVirtualDirectory(label, dirPath, groupFiles),
       priority: 95,
     });
   }
@@ -445,14 +477,10 @@ export async function discoverDatasets(input: {
       });
     }
 
-    // Accompanying slides inside the Xenium run folder (excluding morphology_focus/ and spatial/).
-    const spatialPrefix = dirPath ? `${dirPath}/spatial/` : 'spatial/';
-    const focusPrefix = `${focusDirPath}/`;
-    for (const f of allFiles) {
+    // Accompanying slides directly in the Xenium run folder so nested Visium,
+    // Hamamatsu, or QC-plot images are not stolen before their own discovery steps.
+    for (const f of directFiles) {
       if (consumed.has(f.path)) continue;
-      if (dirPath !== '' && !isWithinDir(f.path, dirPath)) continue;
-      if (f.path.startsWith(focusPrefix) || f.path.startsWith(spatialPrefix)) continue;
-      if (dirPath === '' && getDirName(f.path) !== '') continue;
 
       const ext = getLowerExtension(f.name);
       if (SINGLE_SLIDE_EXTENSIONS.has(ext)) {
