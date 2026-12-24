@@ -46,10 +46,33 @@ async function safeCachePut(cache, request, response) {
   }
 }
 
+async function precacheAppShell(cache) {
+  await cache.addAll(PRECACHE_URLS);
+  try {
+    const indexRes = await cache.match('./index.html');
+    if (!indexRes) return;
+    const html = await indexRes.text();
+    const assetUrls = new Set();
+    const attrRe = /\b(?:src|href)=["']([^"']+\.(?:js|mjs|css|wasm))["']/gi;
+    let match;
+    while ((match = attrRe.exec(html)) !== null) {
+      const resolved = new URL(match[1], self.location.href);
+      if (resolved.origin === self.location.origin) {
+        assetUrls.add(resolved.href);
+      }
+    }
+    if (assetUrls.size > 0) {
+      await cache.addAll(Array.from(assetUrls));
+    }
+  } catch {
+    // Best-effort shell asset precache; runtime fetch handler caches assets too.
+  }
+}
+
 self.addEventListener('install', (event) => {
   self.skipWaiting();
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(PRECACHE_URLS))
+    caches.open(CACHE_NAME).then((cache) => precacheAppShell(cache))
   );
 });
 
@@ -88,7 +111,7 @@ async function handleNavigationRequest(request) {
 
 async function handleStaticRequest(request) {
   const cache = await caches.open(CACHE_NAME);
-  const cached = await cache.match(request);
+  const cached = await cache.match(request, { ignoreVary: true });
   if (cached) {
     return withCoiHeaders(cached);
   }
