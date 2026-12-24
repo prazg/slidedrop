@@ -55,6 +55,40 @@ interface OmeroChannel {
 
 interface OmeroMetadata {
   channels?: OmeroChannel[];
+  rdefs?: {
+    model?: string;
+    defaultT?: number;
+    defaultZ?: number;
+  };
+}
+
+function isBrightfieldOmeZarr(
+  dtype: PixelDtype,
+  sizeC: number,
+  omero: OmeroMetadata | undefined
+): boolean {
+  if (dtype !== 'uint8' || (sizeC !== 3 && sizeC !== 4)) {
+    return false;
+  }
+  const channels = omero?.channels;
+  if (!channels || channels.length === 0) {
+    return true;
+  }
+  const model = omero?.rdefs?.model?.trim().toLowerCase();
+  if (model === 'color') {
+    return true;
+  }
+  if (model === 'greyscale' || model === 'grayscale') {
+    return false;
+  }
+  const labels = channels.slice(0, sizeC).map((c) => (c.label ?? '').trim().toLowerCase());
+  const isRgbLabels =
+    labels.length >= 3 &&
+    (labels[0] === 'r' || labels[0] === 'red') &&
+    (labels[1] === 'g' || labels[1] === 'green') &&
+    (labels[2] === 'b' || labels[2] === 'blue') &&
+    (sizeC === 3 || labels[3] === 'a' || labels[3] === 'alpha' || !labels[3]);
+  return isRgbLabels;
 }
 
 interface DetectedNgffLayout {
@@ -569,43 +603,110 @@ export class OmeZarrSlideSource implements SlideSource {
   }
 
   async getThumbnail(maxDim = 512): Promise<DecodedTile | null> {
-    if (this.levels.length === 0) {
+    if (this.closed || this.levels.length === 0) {
       return null;
     }
     const lowestIdx = this.levels.length - 1;
     const lowest = this.levels[lowestIdx];
-    const tile = await this.getTile({
-      level: lowestIdx,
-      col: 0,
-      row: 0,
-      channel: this.metadata.renderMode === 'brightfield' ? undefined : 0,
-      z: 0,
-      t: 0,
-    });
+    const { width: srcW, height: srcH, tileWidth, tileHeight, cols, rows } = lowest.meta;
+    const channel = this.metadata.renderMode === 'brightfield' ? undefined : 0;
 
-    if (tile.width <= maxDim && tile.height <= maxDim) {
-      return tile;
+    if (cols === 1 && rows === 1) {
+      const tile = await this.getTile({
+        level: lowestIdx,
+        col: 0,
+        row: 0,
+        channel,
+        z: 0,
+        t: 0,
+      });
+
+      if (tile.width <= maxDim && tile.height <= maxDim) {
+        return tile;
+      }
+
+      const scale = Math.min(maxDim / tile.width, maxDim / tile.height);
+      const dstW = Math.max(1, Math.round(tile.width * scale));
+      const dstH = Math.max(1, Math.round(tile.height * scale));
+      const srcData = tile.data as Uint8Array | Uint16Array | Float32Array;
+      const out =
+        tile.dtype === 'uint8'
+          ? new Uint8Array(dstW * dstH * tile.channels)
+          : tile.dtype === 'uint16'
+            ? new Uint16Array(dstW * dstH * tile.channels)
+            : new Float32Array(dstW * dstH * tile.channels);
+
+      for (let y = 0; y < dstH; y++) {
+        const sy = Math.min(tile.height - 1, Math.floor((y / dstH) * tile.height));
+        for (let x = 0; x < dstW; x++) {
+          const sx = Math.min(tile.width - 1, Math.floor((x / dstW) * tile.width));
+          const srcBase = (sy * tile.width + sx) * tile.channels;
+          const dstBase = (y * dstW + x) * tile.channels;
+          for (let c = 0; c < tile.channels; c++) {
+            out[dstBase + c] = srcData[srcBase + c];
+          }
+        }
+      }
+
+      return {
+        width: dstW,
+        height: dstH,
+        channels: tile.channels,
+        dtype: tile.dtype,
+        data: out,
+        byteLength: out.byteLength,
+      };
     }
 
-    const scale = Math.min(maxDim / tile.width, maxDim / tile.height);
-    const dstW = Math.max(1, Math.round(tile.width * scale));
-    const dstH = Math.max(1, Math.round(tile.height * scale));
-    const srcData = tile.data as Uint8Array | Uint16Array | Float32Array;
+    // Multi-tile lowest pyramid level: composite/downsample across the full extent.
+    const scale = Math.min(1, maxDim / srcW, maxDim / srcH);
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+    const channels: 1 | 3 | 4 =
+      this.metadata.renderMode === 'brightfield' && this.dtype === 'uint8'
+        ? this.sizeC === 4
+          ? 4
+          : 3
+        : 1;
     const out =
-      tile.dtype === 'uint8'
-        ? new Uint8Array(dstW * dstH * tile.channels)
-        : tile.dtype === 'uint16'
-          ? new Uint16Array(dstW * dstH * tile.channels)
-          : new Float32Array(dstW * dstH * tile.channels);
+      this.dtype === 'uint8'
+        ? new Uint8Array(dstW * dstH * channels)
+        : this.dtype === 'uint16'
+          ? new Uint16Array(dstW * dstH * channels)
+          : new Float32Array(dstW * dstH * channels);
 
-    for (let y = 0; y < dstH; y++) {
-      const sy = Math.min(lowest.meta.height - 1, Math.floor((y / dstH) * tile.height));
-      for (let x = 0; x < dstW; x++) {
-        const sx = Math.min(lowest.meta.width - 1, Math.floor((x / dstW) * tile.width));
-        const srcBase = (sy * tile.width + sx) * tile.channels;
-        const dstBase = (y * dstW + x) * tile.channels;
-        for (let c = 0; c < tile.channels; c++) {
-          out[dstBase + c] = srcData[srcBase + c];
+    const tileBuckets = new Map<string, { col: number; row: number; pts: Array<{ dx: number; dy: number; sx: number; sy: number }> }>();
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy = Math.min(srcH - 1, Math.floor((dy / dstH) * srcH));
+      const row = Math.floor(sy / tileHeight);
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx = Math.min(srcW - 1, Math.floor((dx / dstW) * srcW));
+        const col = Math.floor(sx / tileWidth);
+        const key = `${col}:${row}`;
+        let bucket = tileBuckets.get(key);
+        if (!bucket) {
+          bucket = { col, row, pts: [] };
+          tileBuckets.set(key, bucket);
+        }
+        bucket.pts.push({ dx, dy, sx: sx - col * tileWidth, sy: sy - row * tileHeight });
+      }
+    }
+
+    for (const bucket of tileBuckets.values()) {
+      const tile = await this.getTile({
+        level: lowestIdx,
+        col: bucket.col,
+        row: bucket.row,
+        channel,
+        z: 0,
+        t: 0,
+      });
+      const srcData = tile.data as Uint8Array | Uint16Array | Float32Array;
+      for (const pt of bucket.pts) {
+        const sBase = (Math.min(pt.sy, tile.height - 1) * tile.width + Math.min(pt.sx, tile.width - 1)) * tile.channels;
+        const dBase = (pt.dy * dstW + pt.dx) * channels;
+        for (let c = 0; c < Math.min(tile.channels, channels); c++) {
+          out[dBase + c] = srcData[sBase + c];
         }
       }
     }
@@ -613,8 +714,8 @@ export class OmeZarrSlideSource implements SlideSource {
     return {
       width: dstW,
       height: dstH,
-      channels: tile.channels,
-      dtype: tile.dtype,
+      channels,
+      dtype: this.dtype,
       data: out,
       byteLength: out.byteLength,
     };
@@ -749,9 +850,9 @@ export const OmeZarrAdapter: SlideSourceAdapter = {
       };
     });
 
-    const hasOmero = Boolean(layout.omero?.channels && layout.omero.channels.length > 0);
-    const renderMode: RenderMode =
-      !hasOmero && dtype === 'uint8' && (sizeC === 3 || sizeC === 4) ? 'brightfield' : 'fluorescence';
+    const renderMode: RenderMode = isBrightfieldOmeZarr(dtype, sizeC, layout.omero)
+      ? 'brightfield'
+      : 'fluorescence';
 
     const channels: ChannelMetadata[] = Array.from({ length: sizeC }, (_, i) => {
       const omeroCh = layout.omero?.channels?.[i];

@@ -49,15 +49,15 @@ interface CodecEntryLike {
   fromConfig(config: unknown, meta: unknown): CodecLike;
 }
 
-async function decompressGzipFallback(bytes: Uint8Array): Promise<Uint8Array> {
-  if (typeof DecompressionStream === 'function') {
-    const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
-    copy.set(bytes);
-    const stream = new Response(copy).body!.pipeThrough(new DecompressionStream('gzip'));
-    const out = await new Response(stream).arrayBuffer();
-    return new Uint8Array(out);
+async function decompressGzip(bytes: Uint8Array): Promise<Uint8Array> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('DecompressionStream is not available to decode gzip Zarr chunks.');
   }
-  throw new Error('No gzip decompressor available in this environment.');
+  const copy = new Uint8Array(new ArrayBuffer(bytes.byteLength));
+  copy.set(bytes);
+  const stream = new Response(copy).body!.pipeThrough(new DecompressionStream('gzip'));
+  const out = await new Response(stream).arrayBuffer();
+  return new Uint8Array(out);
 }
 
 function createZstdCodecEntry(): CodecEntryLike {
@@ -75,12 +75,25 @@ function createZstdCodecEntry(): CodecEntryLike {
   };
 }
 
+function createGzipCodecEntry(): CodecEntryLike {
+  return {
+    kind: 'bytes_to_bytes',
+    fromConfig: () => ({
+      kind: 'bytes_to_bytes',
+      encode: () => {
+        throw new Error('Gzip encoding is not supported by SlideDrop.');
+      },
+      decode: (bytes: Uint8Array): Promise<Uint8Array> => decompressGzip(bytes),
+    }),
+  };
+}
+
 let codecsRegistered = false;
 
 /**
- * Registers offline-capable Zstd (`fzstd`), Blosc (`numcodecs`), and Gzip
- * (`numcodecs` with `DecompressionStream` fallback) codecs with `zarrita`'s
- * codec registry. Safe to call repeatedly.
+ * Registers offline-capable Zstd (`fzstd`), targeted Blosc (`numcodecs/blosc`),
+ * and native `DecompressionStream` Gzip codecs with `zarrita`'s codec registry.
+ * Avoids importing the full `numcodecs` barrel. Safe to call repeatedly.
  */
 export function registerZarrCodecs(): void {
   if (codecsRegistered) {
@@ -91,13 +104,19 @@ export function registerZarrCodecs(): void {
   const zstdLoader = async () => createZstdCodecEntry();
 
   const bloscLoader = async () => {
-    const { Blosc } = await import('numcodecs');
+    const mod = await import('numcodecs/blosc');
+    const Blosc = mod.default;
     return {
       kind: 'bytes_to_bytes' as const,
       fromConfig: (config: unknown) => {
-        const instance = Blosc.fromConfig(
-          (config ?? {}) as Parameters<typeof Blosc.fromConfig>[0]
-        );
+        const cfg = (config ?? {}) as Record<string, unknown>;
+        const instance = Blosc.fromConfig({
+          id: typeof cfg.id === 'string' ? cfg.id : 'blosc',
+          blocksize: typeof cfg.blocksize === 'number' ? cfg.blocksize : undefined,
+          clevel: typeof cfg.clevel === 'number' ? cfg.clevel : undefined,
+          cname: typeof cfg.cname === 'string' ? cfg.cname : undefined,
+          shuffle: typeof cfg.shuffle === 'number' ? cfg.shuffle : undefined,
+        });
         return {
           kind: 'bytes_to_bytes' as const,
           encode: (data: Uint8Array) => instance.encode(data),
@@ -107,37 +126,7 @@ export function registerZarrCodecs(): void {
     };
   };
 
-  const gzipLoader = async () => {
-    try {
-      const { GZip } = await import('numcodecs');
-      return {
-        kind: 'bytes_to_bytes' as const,
-        fromConfig: (config: unknown) => {
-          const cfg = (config ?? {}) as Record<string, unknown>;
-          const instance = GZip.fromConfig({
-            id: typeof cfg.id === 'string' ? cfg.id : 'gzip',
-            level: typeof cfg.level === 'number' ? cfg.level : 1,
-          });
-          return {
-            kind: 'bytes_to_bytes' as const,
-            encode: (data: Uint8Array) => instance.encode(data),
-            decode: (data: Uint8Array) => instance.decode(data),
-          };
-        },
-      };
-    } catch {
-      return {
-        kind: 'bytes_to_bytes' as const,
-        fromConfig: () => ({
-          kind: 'bytes_to_bytes' as const,
-          encode: () => {
-            throw new Error('Gzip encoding is not supported by SlideDrop.');
-          },
-          decode: (bytes: Uint8Array) => decompressGzipFallback(bytes),
-        }),
-      };
-    }
-  };
+  const gzipLoader = async () => createGzipCodecEntry();
 
   zarr.registry.set('zstd', zstdLoader);
   zarr.registry.set('numcodecs.zstd', zstdLoader);

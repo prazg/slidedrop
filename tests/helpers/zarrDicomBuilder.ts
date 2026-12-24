@@ -324,6 +324,159 @@ class DicomWriter {
   }
 }
 
+export interface CompressedZarrOptions {
+  rootName: string;
+  compressor: Record<string, unknown>;
+  compressChunk: (raw: Uint8Array) => Promise<Uint8Array> | Uint8Array;
+}
+
+export async function buildCompressedOmeZarrDirectory(
+  options: CompressedZarrOptions
+): Promise<VirtualDirectory> {
+  const { rootName, compressor, compressChunk } = options;
+  const files: VirtualFile[] = [];
+
+  files.push(makeFile('.zgroup', `${rootName}/.zgroup`, encodeJson({ zarr_format: 2 })));
+  files.push(
+    makeFile(
+      '.zattrs',
+      `${rootName}/.zattrs`,
+      encodeJson({
+        multiscales: [
+          {
+            version: '0.4',
+            name: rootName,
+            axes: [
+              { name: 'c', type: 'channel' },
+              { name: 'y', type: 'space', unit: 'micrometer' },
+              { name: 'x', type: 'space', unit: 'micrometer' },
+            ],
+            datasets: [
+              {
+                path: '0',
+                coordinateTransformations: [{ type: 'scale', scale: [1, 0.25, 0.25] }],
+              },
+            ],
+          },
+        ],
+        omero: {
+          channels: [{ label: 'DAPI', color: '3B82F6', window: { start: 0, end: 65535 } }],
+        },
+      })
+    )
+  );
+
+  // Shape [1, 16, 16], chunks [1, 8, 8] (multi-tile 2x2 lowest level!)
+  files.push(
+    makeFile(
+      '.zarray',
+      `${rootName}/0/.zarray`,
+      encodeJson({
+        zarr_format: 2,
+        shape: [1, 16, 16],
+        chunks: [1, 8, 8],
+        dtype: '<u2',
+        compressor,
+        fill_value: 0,
+        order: 'C',
+        filters: null,
+        dimension_separator: '.',
+      })
+    )
+  );
+
+  for (let ry = 0; ry < 2; ry++) {
+    for (let rx = 0; rx < 2; rx++) {
+      const raw = toUint16ChunkBytes(1, 1, 1, 16, 16, 0, 0, 0, ry * 8, 8, rx * 8, 8, 0);
+      const compressed = await compressChunk(raw);
+      const copy = new Uint8Array(new ArrayBuffer(compressed.byteLength));
+      copy.set(compressed);
+      const key = `0.${ry}.${rx}`;
+      files.push(makeFile(key, `${rootName}/0/${key}`, copy));
+    }
+  }
+
+  return createVirtualDirectoryFromFiles(rootName, files);
+}
+
+export interface RgbOmeZarrOptions {
+  rootName: string;
+  labels?: [string, string, string];
+  rdefsModel?: string;
+}
+
+export function buildRgbOmeZarrWithOmeroDirectory(options: RgbOmeZarrOptions): VirtualDirectory {
+  const { rootName, labels = ['Red', 'Green', 'Blue'], rdefsModel } = options;
+  const files: VirtualFile[] = [];
+
+  const omero: Record<string, unknown> = {
+    channels: labels.map((label, idx) => ({
+      label,
+      color: idx === 0 ? 'FF0000' : idx === 1 ? '00FF00' : '0000FF',
+      window: { start: 0, end: 255 },
+    })),
+  };
+  if (rdefsModel) {
+    omero.rdefs = { model: rdefsModel };
+  }
+
+  files.push(makeFile('.zgroup', `${rootName}/.zgroup`, encodeJson({ zarr_format: 2 })));
+  files.push(
+    makeFile(
+      '.zattrs',
+      `${rootName}/.zattrs`,
+      encodeJson({
+        multiscales: [
+          {
+            version: '0.4',
+            name: rootName,
+            axes: [
+              { name: 'c', type: 'channel' },
+              { name: 'y', type: 'space', unit: 'micrometer' },
+              { name: 'x', type: 'space', unit: 'micrometer' },
+            ],
+            datasets: [
+              {
+                path: '0',
+                coordinateTransformations: [{ type: 'scale', scale: [1, 0.25, 0.25] }],
+              },
+            ],
+          },
+        ],
+        omero,
+      })
+    )
+  );
+
+  // Shape [3, 8, 8], single chunk per channel [1, 8, 8]
+  files.push(
+    makeFile(
+      '.zarray',
+      `${rootName}/0/.zarray`,
+      encodeJson({
+        zarr_format: 2,
+        shape: [3, 8, 8],
+        chunks: [1, 8, 8],
+        dtype: '|u1',
+        compressor: null,
+        fill_value: 0,
+        order: 'C',
+        filters: null,
+        dimension_separator: '.',
+      })
+    )
+  );
+
+  for (let c = 0; c < 3; c++) {
+    const buf = new ArrayBuffer(64);
+    const bytes = new Uint8Array(buf);
+    bytes.fill(c === 0 ? 220 : c === 1 ? 150 : 190);
+    files.push(makeFile(`${c}.0.0`, `${rootName}/0/${c}.0.0`, bytes));
+  }
+
+  return createVirtualDirectoryFromFiles(rootName, files);
+}
+
 export interface MinimalDicomWsiOptions {
   totalWidth?: number;
   totalHeight?: number;
@@ -331,6 +484,8 @@ export interface MinimalDicomWsiOptions {
   tileHeight?: number;
   imageType?: string;
   pixelSpacingMm?: [number, number];
+  transferSyntaxUid?: string;
+  encapsulatedFrameBytes?: Uint8Array;
   frameFillFn?: (frameIdx: number, x: number, y: number) => [number, number, number];
 }
 
@@ -347,9 +502,11 @@ export function buildMinimalDicomWsiBuffer(
   const imageType = options.imageType ?? 'ORIGINAL\\PRIMARY\\VOLUME\\NONE';
   const [rowSp, colSp] = options.pixelSpacingMm ?? [0.0005, 0.00025];
 
+  const transferSyntaxUid = options.transferSyntaxUid ?? '1.2.840.10008.1.2.1';
+
   // Meta information group 0002
   const meta = new DicomWriter();
-  meta.writeStringElement(0x0002, 0x0010, 'UI', '1.2.840.10008.1.2.1'); // Explicit VR LE
+  meta.writeStringElement(0x0002, 0x0010, 'UI', transferSyntaxUid);
   const metaBytes = meta.toBytes();
 
   const file = new DicomWriter();
@@ -383,24 +540,65 @@ export function buildMinimalDicomWsiBuffer(
   file.writeUint32Element(0x0048, 0x0006, totalWidth); // TotalPixelMatrixColumns
   file.writeUint32Element(0x0048, 0x0007, totalHeight); // TotalPixelMatrixRows
 
-  const frameByteLen = tileWidth * tileHeight * 3;
-  const pixelBytes = new Uint8Array(numFrames * frameByteLen);
-  const fill =
-    options.frameFillFn ??
-    ((frameIdx, x, y) => [frameIdx * 40 + x * 4, y * 10, 120 + frameIdx * 20]);
+  if (options.encapsulatedFrameBytes) {
+    // Write encapsulated OB PixelData with undefined length (0xFFFFFFFF):
+    // Item 0 (empty Basic Offset Table), Item 1 (frame payload), Sequence Delimitation Item
+    const frame = options.encapsulatedFrameBytes;
+    const paddedFrameLen = frame.byteLength % 2 === 0 ? frame.byteLength : frame.byteLength + 1;
+    const headerBuf = new ArrayBuffer(12);
+    const hv = new DataView(headerBuf);
+    hv.setUint16(0, 0x7fe0, true);
+    hv.setUint16(2, 0x0010, true);
+    hv.setUint8(4, 'O'.charCodeAt(0));
+    hv.setUint8(5, 'B'.charCodeAt(0));
+    hv.setUint16(6, 0, true);
+    hv.setUint32(8, 0xffffffff, true);
+    file.pushBytes(new Uint8Array(headerBuf));
 
-  for (let f = 0; f < numFrames; f++) {
-    let ptr = f * frameByteLen;
-    for (let y = 0; y < tileHeight; y++) {
-      for (let x = 0; x < tileWidth; x++) {
-        const [r, g, b] = fill(f, x, y);
-        pixelBytes[ptr++] = r & 0xff;
-        pixelBytes[ptr++] = g & 0xff;
-        pixelBytes[ptr++] = b & 0xff;
+    // Empty BOT item (FFFE,E000, len=0)
+    const botBuf = new ArrayBuffer(8);
+    const bv = new DataView(botBuf);
+    bv.setUint16(0, 0xfffe, true);
+    bv.setUint16(2, 0xe000, true);
+    bv.setUint32(4, 0, true);
+    file.pushBytes(new Uint8Array(botBuf));
+
+    // Frame item (FFFE,E000, len=paddedFrameLen)
+    const itemBuf = new ArrayBuffer(8 + paddedFrameLen);
+    const iv = new DataView(itemBuf);
+    iv.setUint16(0, 0xfffe, true);
+    iv.setUint16(2, 0xe000, true);
+    iv.setUint32(4, paddedFrameLen, true);
+    new Uint8Array(itemBuf, 8).set(frame);
+    file.pushBytes(new Uint8Array(itemBuf));
+
+    // Sequence delimitation item (FFFE,E0DD, len=0)
+    const delimBuf = new ArrayBuffer(8);
+    const dv = new DataView(delimBuf);
+    dv.setUint16(0, 0xfffe, true);
+    dv.setUint16(2, 0xe0dd, true);
+    dv.setUint32(4, 0, true);
+    file.pushBytes(new Uint8Array(delimBuf));
+  } else {
+    const frameByteLen = tileWidth * tileHeight * 3;
+    const pixelBytes = new Uint8Array(numFrames * frameByteLen);
+    const fill =
+      options.frameFillFn ??
+      ((frameIdx, x, y) => [frameIdx * 40 + x * 4, y * 10, 120 + frameIdx * 20]);
+
+    for (let f = 0; f < numFrames; f++) {
+      let ptr = f * frameByteLen;
+      for (let y = 0; y < tileHeight; y++) {
+        for (let x = 0; x < tileWidth; x++) {
+          const [r, g, b] = fill(f, x, y);
+          pixelBytes[ptr++] = r & 0xff;
+          pixelBytes[ptr++] = g & 0xff;
+          pixelBytes[ptr++] = b & 0xff;
+        }
       }
     }
-  }
 
-  file.writeRawOBElement(0x7fe0, 0x0010, pixelBytes);
+    file.writeRawOBElement(0x7fe0, 0x0010, pixelBytes);
+  }
   return file.toBytes();
 }

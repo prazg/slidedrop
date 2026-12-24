@@ -20,6 +20,35 @@ const DICOM_PEEK_BYTES = 65536;
 const LARGE_DICOM_HINT =
   'Open SlideDrop in desktop Chrome or Edge with COOP/COEP enabled so multi-GB DICOM WSIs stream directly from disk via OpenSlide libdicom.';
 
+const SUPPORTED_JPEG_TRANSFER_SYNTAXES = new Set([
+  '1.2.840.10008.1.2.4.50', // JPEG Baseline (Process 1)
+  '1.2.840.10008.1.2.4.51', // JPEG Extended (Process 2 & 4)
+]);
+
+const TRANSFER_SYNTAX_LABELS: Record<string, string> = {
+  '1.2.840.10008.1.2.4.70': 'JPEG Lossless',
+  '1.2.840.10008.1.2.4.80': 'JPEG-LS Lossless',
+  '1.2.840.10008.1.2.4.81': 'JPEG-LS Near-Lossless',
+  '1.2.840.10008.1.2.4.90': 'JPEG 2000 Lossless',
+  '1.2.840.10008.1.2.4.91': 'JPEG 2000',
+  '1.2.840.10008.1.2.4.201': 'HTJ2K Lossless',
+  '1.2.840.10008.1.2.4.202': 'HTJ2K RPCL Lossless',
+  '1.2.840.10008.1.2.4.203': 'HTJ2K',
+  '1.2.840.10008.1.2.5': 'RLE Lossless',
+};
+
+function assertSupportedEncapsulatedSyntax(dataSet: DataSet): void {
+  const ts = (dataSet.string('x00020010') ?? '').trim();
+  if (ts && !SUPPORTED_JPEG_TRANSFER_SYNTAXES.has(ts)) {
+    const label = TRANSFER_SYNTAX_LABELS[ts] ?? 'Unsupported Encapsulated Transfer Syntax';
+    throw new SlideLoadError(
+      'DECODE_FAILED',
+      `Encapsulated DICOM transfer syntax "${label}" (${ts}) is not supported by the JS fallback decoder.`,
+      { hint: LARGE_DICOM_HINT }
+    );
+  }
+}
+
 interface ParsedDicomLevel {
   meta: PyramidLevel;
   dataSet: DataSet;
@@ -254,7 +283,7 @@ export class DicomWsiSlideSource implements SlideSource {
   readonly engine = 'dicom-wsi' as const;
   readonly metadata: SlideMetadata;
 
-  private readonly levels: ParsedDicomLevel[];
+  private levels: ParsedDicomLevel[];
   private readonly associated: Map<string, ParsedAssociatedImage>;
   private closed = false;
 
@@ -316,23 +345,35 @@ export class DicomWsiSlideSource implements SlideSource {
     }
 
     if (pixelDataElement.encapsulatedPixelData) {
-      const jpegBytes = readEncapsulatedFrameBytes(dataSet, pixelDataElement, frameIndex);
-      if (typeof createImageBitmap !== 'function') {
+      assertSupportedEncapsulatedSyntax(dataSet);
+      try {
+        const jpegBytes = readEncapsulatedFrameBytes(dataSet, pixelDataElement, frameIndex);
+        if (typeof createImageBitmap !== 'function') {
+          throw new SlideLoadError(
+            'DECODE_FAILED',
+            'Encapsulated DICOM JPEG frames require createImageBitmap in the browser.',
+            { hint: LARGE_DICOM_HINT }
+          );
+        }
+        const bitmap = await createImageBitmap(new Blob([jpegBytes], { type: 'image/jpeg' }));
+        return {
+          width: bitmap.width,
+          height: bitmap.height,
+          channels: 4,
+          dtype: 'uint8',
+          data: bitmap,
+          byteLength: bitmap.width * bitmap.height * 4,
+        };
+      } catch (cause) {
+        if (cause instanceof SlideLoadError) {
+          throw cause;
+        }
         throw new SlideLoadError(
           'DECODE_FAILED',
-          'Encapsulated DICOM JPEG frames require createImageBitmap in the browser.',
-          { hint: LARGE_DICOM_HINT }
+          `Failed to decode encapsulated DICOM JPEG frame ${frameIndex}.`,
+          { hint: LARGE_DICOM_HINT, cause }
         );
       }
-      const bitmap = await createImageBitmap(new Blob([jpegBytes], { type: 'image/jpeg' }));
-      return {
-        width: bitmap.width,
-        height: bitmap.height,
-        channels: 4,
-        dtype: 'uint8',
-        data: bitmap,
-        byteLength: bitmap.width * bitmap.height * 4,
-      };
     }
 
     return decodeUncompressedFrame(
@@ -350,13 +391,28 @@ export class DicomWsiSlideSource implements SlideSource {
   }
 
   async getAssociatedImage(name: string): Promise<ImageBitmap | null> {
+    if (this.closed) {
+      return null;
+    }
     const assoc = this.associated.get(name.toLowerCase());
     if (!assoc || typeof createImageBitmap !== 'function') {
       return null;
     }
     if (assoc.pixelDataElement.encapsulatedPixelData) {
-      const bytes = readEncapsulatedFrameBytes(assoc.dataSet, assoc.pixelDataElement, 0);
-      return createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+      assertSupportedEncapsulatedSyntax(assoc.dataSet);
+      try {
+        const bytes = readEncapsulatedFrameBytes(assoc.dataSet, assoc.pixelDataElement, 0);
+        return await createImageBitmap(new Blob([bytes], { type: 'image/jpeg' }));
+      } catch (cause) {
+        if (cause instanceof SlideLoadError) {
+          throw cause;
+        }
+        throw new SlideLoadError(
+          'DECODE_FAILED',
+          `Failed to decode encapsulated DICOM associated image "${name}".`,
+          { hint: LARGE_DICOM_HINT, cause }
+        );
+      }
     }
     const decoded = decodeUncompressedFrame(
       assoc.dataSet,
@@ -397,34 +453,126 @@ export class DicomWsiSlideSource implements SlideSource {
   }
 
   async getThumbnail(maxDim = 512): Promise<DecodedTile | ImageBitmap | null> {
-    if (this.levels.length === 0) {
+    if (this.closed || this.levels.length === 0) {
       return null;
     }
     const lowestIdx = this.levels.length - 1;
-    const tile = await this.getTile({ level: lowestIdx, col: 0, row: 0 });
-    if (!(tile.data instanceof Uint8Array || tile.data instanceof Uint16Array)) {
-      return tile;
-    }
-    if (tile.width <= maxDim && tile.height <= maxDim) {
-      return tile;
+    const lowest = this.levels[lowestIdx];
+    const { width: srcW, height: srcH, tileWidth, tileHeight, cols, rows } = lowest.meta;
+
+    if (cols === 1 && rows === 1) {
+      const tile = await this.getTile({ level: lowestIdx, col: 0, row: 0 });
+      if (!(tile.data instanceof Uint8Array || tile.data instanceof Uint16Array)) {
+        return tile;
+      }
+      if (tile.width <= maxDim && tile.height <= maxDim) {
+        return tile;
+      }
+
+      const scale = Math.min(maxDim / tile.width, maxDim / tile.height);
+      const dstW = Math.max(1, Math.round(tile.width * scale));
+      const dstH = Math.max(1, Math.round(tile.height * scale));
+      const src = tile.data;
+      const out =
+        tile.dtype === 'uint16'
+          ? new Uint16Array(dstW * dstH * tile.channels)
+          : new Uint8Array(dstW * dstH * tile.channels);
+
+      for (let y = 0; y < dstH; y++) {
+        const sy = Math.min(tile.height - 1, Math.floor((y / dstH) * tile.height));
+        for (let x = 0; x < dstW; x++) {
+          const sx = Math.min(tile.width - 1, Math.floor((x / dstW) * tile.width));
+          const sBase = (sy * tile.width + sx) * tile.channels;
+          const dBase = (y * dstW + x) * tile.channels;
+          for (let c = 0; c < tile.channels; c++) {
+            out[dBase + c] = src[sBase + c];
+          }
+        }
+      }
+
+      return {
+        width: dstW,
+        height: dstH,
+        channels: tile.channels,
+        dtype: tile.dtype,
+        data: out,
+        byteLength: out.byteLength,
+      };
     }
 
-    const scale = Math.min(maxDim / tile.width, maxDim / tile.height);
-    const dstW = Math.max(1, Math.round(tile.width * scale));
-    const dstH = Math.max(1, Math.round(tile.height * scale));
-    const src = tile.data;
+    // Multi-tile lowest pyramid level: composite/downsample across the full extent.
+    const scale = Math.min(1, maxDim / srcW, maxDim / srcH);
+    const dstW = Math.max(1, Math.round(srcW * scale));
+    const dstH = Math.max(1, Math.round(srcH * scale));
+    const ch: 1 | 3 | 4 =
+      lowest.samplesPerPixel >= 4 ? 4 : lowest.samplesPerPixel === 3 ? 3 : 1;
+    const dtype: PixelDtype = lowest.bitsAllocated === 16 ? 'uint16' : 'uint8';
     const out =
-      tile.dtype === 'uint16'
-        ? new Uint16Array(dstW * dstH * tile.channels)
-        : new Uint8Array(dstW * dstH * tile.channels);
+      dtype === 'uint16'
+        ? new Uint16Array(dstW * dstH * ch)
+        : new Uint8Array(dstW * dstH * ch);
 
-    for (let y = 0; y < dstH; y++) {
-      const sy = Math.min(tile.height - 1, Math.floor((y / dstH) * tile.height));
-      for (let x = 0; x < dstW; x++) {
-        const sx = Math.min(tile.width - 1, Math.floor((x / dstW) * tile.width));
-        const sBase = (sy * tile.width + sx) * tile.channels;
-        const dBase = (y * dstW + x) * tile.channels;
-        for (let c = 0; c < tile.channels; c++) {
+    if (lowest.pixelDataElement.encapsulatedPixelData) {
+      if (typeof OffscreenCanvas === 'function' || typeof document !== 'undefined') {
+        const canvas =
+          typeof OffscreenCanvas === 'function'
+            ? new OffscreenCanvas(dstW, dstH)
+            : Object.assign(document.createElement('canvas'), { width: dstW, height: dstH });
+        const ctx = canvas.getContext('2d') as CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D | null;
+        if (!ctx) return null;
+        for (let r = 0; r < rows; r++) {
+          for (let c = 0; c < cols; c++) {
+            const tile = await this.getTile({ level: lowestIdx, col: c, row: r });
+            if (typeof ImageBitmap !== 'undefined' && tile.data instanceof ImageBitmap) {
+              ctx.drawImage(
+                tile.data,
+                c * tileWidth * scale,
+                r * tileHeight * scale,
+                tile.width * scale,
+                tile.height * scale
+              );
+              tile.data.close();
+            }
+          }
+        }
+        const img = ctx.getImageData(0, 0, dstW, dstH);
+        const rgba = new Uint8Array(img.data.buffer, img.data.byteOffset, img.data.byteLength).slice();
+        return {
+          width: dstW,
+          height: dstH,
+          channels: 4,
+          dtype: 'uint8',
+          data: rgba,
+          byteLength: rgba.byteLength,
+        };
+      }
+      return null;
+    }
+
+    const tileBuckets = new Map<string, { col: number; row: number; pts: Array<{ dx: number; dy: number; sx: number; sy: number }> }>();
+    for (let dy = 0; dy < dstH; dy++) {
+      const sy = Math.min(srcH - 1, Math.floor((dy / dstH) * srcH));
+      const row = Math.floor(sy / tileHeight);
+      for (let dx = 0; dx < dstW; dx++) {
+        const sx = Math.min(srcW - 1, Math.floor((dx / dstW) * srcW));
+        const col = Math.floor(sx / tileWidth);
+        const key = `${col}:${row}`;
+        let bucket = tileBuckets.get(key);
+        if (!bucket) {
+          bucket = { col, row, pts: [] };
+          tileBuckets.set(key, bucket);
+        }
+        bucket.pts.push({ dx, dy, sx: sx - col * tileWidth, sy: sy - row * tileHeight });
+      }
+    }
+
+    for (const bucket of tileBuckets.values()) {
+      const tile = await this.getTile({ level: lowestIdx, col: bucket.col, row: bucket.row });
+      const src = tile.data as Uint8Array | Uint16Array;
+      for (const pt of bucket.pts) {
+        const sBase = (Math.min(pt.sy, tile.height - 1) * tile.width + Math.min(pt.sx, tile.width - 1)) * tile.channels;
+        const dBase = (pt.dy * dstW + pt.dx) * ch;
+        for (let c = 0; c < Math.min(tile.channels, ch); c++) {
           out[dBase + c] = src[sBase + c];
         }
       }
@@ -433,8 +581,8 @@ export class DicomWsiSlideSource implements SlideSource {
     return {
       width: dstW,
       height: dstH,
-      channels: tile.channels,
-      dtype: tile.dtype,
+      channels: ch,
+      dtype,
       data: out,
       byteLength: out.byteLength,
     };
@@ -442,6 +590,8 @@ export class DicomWsiSlideSource implements SlideSource {
 
   async close(): Promise<void> {
     this.closed = true;
+    this.levels = [];
+    this.associated.clear();
   }
 }
 

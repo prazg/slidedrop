@@ -12,8 +12,10 @@ import {
 import { createVirtualDirectoryFromFiles, createVirtualFile } from '../../src/core/vfs';
 import type { DatasetEntry } from '../../src/core/types';
 import {
+  buildCompressedOmeZarrDirectory,
   buildOmeZarrV04Directory,
   buildOmeZarrV05Directory,
+  buildRgbOmeZarrWithOmeroDirectory,
 } from '../helpers/zarrDicomBuilder';
 
 describe('LocalZarrStore & registerZarrCodecs', () => {
@@ -156,6 +158,136 @@ describe('OmeZarrAdapter', () => {
     expect((tile.data as Uint8Array)[0]).toBe(100);
     expect((tile.data as Uint8Array)[5]).toBe(105);
     await source.close();
+  });
+
+  it('round-trips gzip-compressed OME-Zarr chunks and composites multi-tile getThumbnail()', async () => {
+    const dir = await buildCompressedOmeZarrDirectory({
+      rootName: 'gzip.ome.zarr',
+      compressor: { id: 'gzip', level: 1 },
+      compressChunk: (raw) => fflate.gzipSync(raw),
+    });
+    const entry: DatasetEntry = {
+      id: 'zarr-gzip',
+      label: 'gzip.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dir.listFiles(),
+      directory: dir,
+      priority: 90,
+    };
+
+    const source = await OmeZarrAdapter.open(entry);
+    const tile11 = await source.getTile({ level: 0, col: 1, row: 1, channel: 0 });
+    expect((tile11.data as Uint16Array)[0]).toBe(8 * 5 + 8);
+    expect((tile11.data as Uint16Array)[7 * 8 + 7]).toBe(15 * 5 + 15);
+
+    // Multi-tile lowest level thumbnail must cover full 16x16 extent, not just tile (0,0)
+    const thumb = await source.getThumbnail(16);
+    expect(thumb).not.toBeNull();
+    expect(thumb!.width).toBe(16);
+    expect(thumb!.height).toBe(16);
+    const thumbTile = thumb as import('../../src/core/types').DecodedTile;
+    const thumbData = thumbTile.data as Uint16Array;
+    expect(thumbData[15 * 16 + 15]).toBe(15 * 5 + 15);
+    await source.close();
+  });
+
+  it('round-trips zstd-compressed OME-Zarr chunks via fzstd through OmeZarrAdapter.open()', async () => {
+    const Zstd = (await import('numcodecs/zstd')).default;
+    const encoder = Zstd.fromConfig({ id: 'zstd', level: 1 });
+    const dir = await buildCompressedOmeZarrDirectory({
+      rootName: 'zstd.ome.zarr',
+      compressor: { id: 'zstd', level: 1 },
+      compressChunk: (raw) => encoder.encode(raw),
+    });
+    const entry: DatasetEntry = {
+      id: 'zarr-zstd',
+      label: 'zstd.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dir.listFiles(),
+      directory: dir,
+      priority: 90,
+    };
+
+    const source = await OmeZarrAdapter.open(entry);
+    const tile10 = await source.getTile({ level: 0, col: 1, row: 0, channel: 0 });
+    expect((tile10.data as Uint16Array)[0]).toBe(0 * 5 + 8);
+    expect((tile10.data as Uint16Array)[3 * 8 + 4]).toBe(3 * 5 + 12);
+    await source.close();
+  });
+
+  it('round-trips blosc-compressed OME-Zarr chunks via targeted numcodecs/blosc through OmeZarrAdapter.open()', async () => {
+    const Blosc = (await import('numcodecs/blosc')).default;
+    const encoder = Blosc.fromConfig({ id: 'blosc', cname: 'lz4', clevel: 1, shuffle: 1 });
+    const dir = await buildCompressedOmeZarrDirectory({
+      rootName: 'blosc.ome.zarr',
+      compressor: { id: 'blosc', cname: 'lz4', clevel: 1, shuffle: 1 },
+      compressChunk: (raw) => encoder.encode(raw),
+    });
+    const entry: DatasetEntry = {
+      id: 'zarr-blosc',
+      label: 'blosc.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dir.listFiles(),
+      directory: dir,
+      priority: 90,
+    };
+
+    const source = await OmeZarrAdapter.open(entry);
+    const tile01 = await source.getTile({ level: 0, col: 0, row: 1, channel: 0 });
+    expect((tile01.data as Uint16Array)[0]).toBe(8 * 5 + 0);
+    expect((tile01.data as Uint16Array)[7 * 8 + 7]).toBe(15 * 5 + 7);
+    await source.close();
+  });
+
+  it('classifies RGB uint8 OME-Zarr with omero metadata as brightfield for color rdefs or RGB labels', async () => {
+    const dirColor = buildRgbOmeZarrWithOmeroDirectory({
+      rootName: 'he-color.ome.zarr',
+      labels: ['Stain 1', 'Stain 2', 'Stain 3'],
+      rdefsModel: 'color',
+    });
+    const sColor = await OmeZarrAdapter.open({
+      id: 'he-color',
+      label: 'he-color.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dirColor.listFiles(),
+      directory: dirColor,
+      priority: 90,
+    });
+    expect(sColor.metadata.renderMode).toBe('brightfield');
+    const rgbTile = await sColor.getTile({ level: 0, col: 0, row: 0 });
+    expect(rgbTile.channels).toBe(3);
+    expect(Array.from((rgbTile.data as Uint8Array).slice(0, 3))).toEqual([220, 150, 190]);
+    await sColor.close();
+
+    const dirLabels = buildRgbOmeZarrWithOmeroDirectory({
+      rootName: 'he-rgb.ome.zarr',
+      labels: ['Red', 'Green', 'Blue'],
+    });
+    const sLabels = await OmeZarrAdapter.open({
+      id: 'he-rgb',
+      label: 'he-rgb.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dirLabels.listFiles(),
+      directory: dirLabels,
+      priority: 90,
+    });
+    expect(sLabels.metadata.renderMode).toBe('brightfield');
+    await sLabels.close();
+
+    const dirFluo = buildRgbOmeZarrWithOmeroDirectory({
+      rootName: 'fluo-3ch.ome.zarr',
+      labels: ['DAPI', 'FITC', 'Cy5'],
+    });
+    const sFluo = await OmeZarrAdapter.open({
+      id: 'fluo-3ch',
+      label: 'fluo-3ch.ome.zarr',
+      kind: 'ome-zarr',
+      files: await dirFluo.listFiles(),
+      directory: dirFluo,
+      priority: 90,
+    });
+    expect(sFluo.metadata.renderMode).toBe('fluorescence');
+    await sFluo.close();
   });
 
   it('returns false in canOpen for unrelated directory', async () => {
