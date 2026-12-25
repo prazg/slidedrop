@@ -268,6 +268,7 @@ describe('public/coi-sw.js and manifest.webmanifest', () => {
 
     const swSelf = {
       location: { origin },
+      registration: { scope: origin + '/' },
       skipWaiting,
       clients: { claim },
       addEventListener: (type: string, handler: (event: unknown) => void) => {
@@ -315,7 +316,7 @@ describe('public/coi-sw.js and manifest.webmanifest', () => {
     });
     await Promise.all(waitUntilPromises);
 
-    expect(deletedCaches).toEqual(['slidedrop-v0']);
+    expect(deletedCaches).toEqual(['slidedrop-v0', 'slidedrop-v1']);
     expect(claim).toHaveBeenCalledTimes(1);
   });
 
@@ -502,5 +503,93 @@ describe('public/coi-sw.js and manifest.webmanifest', () => {
     });
 
     expect(iconSource).toContain('<svg');
+  });
+
+  it('bypasses /api/* routes (root and scope-relative) and requests with Authorization or X-SlideDrop-Token headers without caching', async () => {
+    const rootHarness = loadServiceWorkerHarness('http://127.0.0.1:8765');
+
+    const bypassedUrls = [
+      'http://127.0.0.1:8765/api/health',
+      'http://127.0.0.1:8765/api/datasets/1/tile?level=0&col=0&row=0',
+      'http://127.0.0.1:8765/api',
+    ];
+    for (const url of bypassedUrls) {
+      const respondWith = vi.fn();
+      rootHarness.handlers.get('fetch')?.({
+        request: new Request(url, { method: 'GET' }),
+        respondWith,
+      });
+      expect(respondWith, `Expected SW bypass for ${url}`).not.toHaveBeenCalled();
+    }
+
+    const authRespondWith = vi.fn();
+    rootHarness.handlers.get('fetch')?.({
+      request: new Request('http://127.0.0.1:8765/assets/protected.bin', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer secret-token' },
+      }),
+      respondWith: authRespondWith,
+    });
+    expect(authRespondWith).not.toHaveBeenCalled();
+
+    const customTokenRespondWith = vi.fn();
+    rootHarness.handlers.get('fetch')?.({
+      request: new Request('http://127.0.0.1:8765/assets/protected.bin', {
+        method: 'GET',
+        headers: { 'X-SlideDrop-Token': 'secret-token' },
+      }),
+      respondWith: customTokenRespondWith,
+    });
+    expect(customTokenRespondWith).not.toHaveBeenCalled();
+
+    expect(rootHarness.fakeCache.put).not.toHaveBeenCalled();
+    expect(rootHarness.fetchMock).not.toHaveBeenCalled();
+
+    // Verify subpath deployment scope (e.g. GitHub Pages /slidedrop/) also bypasses ./api/*
+    const subpathHandlers = new Map<string, (event: unknown) => void>();
+    const subpathCache = {
+      addAll: vi.fn(async () => {}),
+      match: vi.fn(async () => undefined),
+      put: vi.fn(async () => {}),
+    };
+    const subpathCaches = {
+      open: vi.fn(async () => subpathCache),
+      keys: vi.fn(async () => []),
+      delete: vi.fn(async () => true),
+    };
+    const subpathFetch = vi.fn();
+    const subpathSelf = {
+      location: { origin: 'https://example.github.io' },
+      registration: { scope: 'https://example.github.io/slidedrop/' },
+      skipWaiting: vi.fn(),
+      clients: { claim: vi.fn(async () => {}) },
+      addEventListener: (type: string, handler: (event: unknown) => void) => {
+        subpathHandlers.set(type, handler);
+      },
+    };
+    const runner = new Function(
+      'URL',
+      'Headers',
+      'Response',
+      'Set',
+      'Promise',
+      'caches',
+      'fetch',
+      'self',
+      coiSwSource
+    );
+    runner(URL, Headers, Response, Set, Promise, subpathCaches, subpathFetch, subpathSelf);
+
+    const subpathApiRespondWith = vi.fn();
+    subpathHandlers.get('fetch')?.({
+      request: new Request('https://example.github.io/slidedrop/api/health', {
+        method: 'GET',
+      }),
+      respondWith: subpathApiRespondWith,
+    });
+    expect(subpathApiRespondWith).not.toHaveBeenCalled();
+    expect(subpathCache.put).not.toHaveBeenCalled();
+    expect(subpathFetch).not.toHaveBeenCalled();
+    expect(coiSwSource).toContain("const CACHE_NAME = 'slidedrop-v2';");
   });
 });

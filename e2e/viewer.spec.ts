@@ -7,7 +7,7 @@ const APP_ORIGIN = 'http://127.0.0.1:4173';
 const DIST_INDEX_PATH = path.resolve('dist', 'index.html');
 const KASPERSKY_ORIGIN = 'http://gc.kis.v2.scr.kaspersky-labs.com';
 const EXPECTED_CSP =
-  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';";
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';";
 const SCREENSHOT_DIR = path.resolve(
   '.superpowers',
   'sdd',

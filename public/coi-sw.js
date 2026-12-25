@@ -1,4 +1,4 @@
-const CACHE_NAME = 'slidedrop-v1';
+const CACHE_NAME = 'slidedrop-v2';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -121,6 +121,22 @@ async function handleStaticRequest(request) {
   return withCoiHeaders(response);
 }
 
+function isApiPath(pathname) {
+  if (pathname === '/api' || pathname.startsWith('/api/')) return true;
+  const scope = self.registration && self.registration.scope;
+  if (scope) {
+    try {
+      const apiPrefix = new URL('./api/', scope).pathname;
+      if (pathname.startsWith(apiPrefix) || pathname === apiPrefix.slice(0, -1)) {
+        return true;
+      }
+    } catch {
+      // Ignore invalid scope URLs and rely on fallback pattern check.
+    }
+  }
+  return /\/api(\/|$)/.test(pathname);
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
@@ -133,6 +149,14 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (url.origin !== self.location.origin) return;
+
+  if (
+    isApiPath(url.pathname) ||
+    request.headers.has('Authorization') ||
+    request.headers.has('X-SlideDrop-Token')
+  ) {
+    return;
+  }
 
   if (isNavigationOrHtml(request, url)) {
     event.respondWith(handleNavigationRequest(request));

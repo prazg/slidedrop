@@ -24,7 +24,8 @@ export type EngineKind =
   | 'openslide-wasm'
   | 'dicom-wsi'
   | 'raster'
-  | 'synthetic';
+  | 'synthetic'
+  | 'local-bridge';
 
 export type RenderMode = 'brightfield' | 'fluorescence';
 
@@ -161,4 +162,99 @@ export interface SlideSourceAdapter {
   readonly priority: number;
   canOpen(entry: DatasetEntry): Promise<boolean>;
   open(entry: DatasetEntry): Promise<SlideSource>;
+}
+
+export interface BridgeReaderCapability {
+  available: boolean;
+  backend: string | null;
+  installHint?: string;
+}
+
+export interface BridgeHealth {
+  status: 'ok';
+  version: string;
+  pid: number;
+  readers: Record<string, BridgeReaderCapability>;
+  allowedRootsCount: number;
+  datasetCount: number;
+}
+
+export interface BridgeDatasetInfo {
+  id: string;
+  label: string;
+  formatLabel: string;
+  kind: string;
+  group?: string;
+  sceneIndex?: number;
+  readerAvailable: boolean;
+  installHint?: string;
+  hasSpatial: boolean;
+  spatialKind?: 'xenium' | 'visium' | 'visium-hd';
+}
+
+export interface SpatialGeneInfo {
+  id: number;
+  name: string;
+  count: number;
+}
+
+export interface SpatialSummary {
+  kind: 'xenium' | 'visium' | 'visium-hd';
+  available: boolean;
+  warning?: string;
+  hasTranscripts: boolean;
+  hasCellBoundaries: boolean;
+  hasNucleusBoundaries: boolean;
+  hasSpots: boolean;
+  totalTranscripts: number;
+  totalCells: number;
+  totalSpots: number;
+  mppX?: number;
+  mppY?: number;
+  binResolutions?: string[];
+  activeBinResolution?: string;
+  genes: SpatialGeneInfo[];
+}
+
+export interface SpatialPickResult {
+  kind: 'cell' | 'spot' | 'none';
+  id?: string;
+  x: number;
+  y: number;
+  distancePx?: number;
+  cellAreaUm2?: number;
+  nucleusAreaUm2?: number;
+  transcriptCount?: number;
+  topGenes?: Array<{ name: string; count: number }>;
+  arrayRow?: number;
+  arrayCol?: number;
+  inTissue?: boolean;
+}
+
+export interface DecodedTranscripts {
+  returnedCount: number;
+  totalInViewport: number;
+  subsampled: boolean;
+  x: Float32Array;
+  y: Float32Array;
+  geneIdx: Uint16Array;
+}
+
+export interface DecodedBoundaries {
+  polygonCount: number;
+  vertexCount: number;
+  truncated: boolean;
+  offsets: Uint32Array;
+  xy: Float32Array;
+}
+
+export interface DecodedSpots {
+  returnedCount: number;
+  totalInViewport: number;
+  subsampled: boolean;
+  isSquareBin: boolean;
+  spotRadiusPx: number;
+  x: Float32Array;
+  y: Float32Array;
+  inTissue: Uint8Array;
 }
