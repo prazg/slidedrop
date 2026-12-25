@@ -371,7 +371,10 @@ def create_app(
     ) -> Response:
         ds = get_dataset(dataset_id)
         with reader_pool.borrow(ds) as reader:
-            tile = reader.read_tile(level=level, col=col, row=row, channel=channel, z=z, t=t)
+            try:
+                tile = reader.read_tile(level=level, col=col, row=row, channel=channel, z=z, t=t)
+            except IndexError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         return _tile_response(tile)
 
     @app.get("/api/datasets/{dataset_id}/thumbnail")
@@ -405,7 +408,10 @@ def create_app(
     ) -> ChannelHistogramModel:
         ds = get_dataset(dataset_id)
         with reader_pool.borrow(ds) as reader:
-            return reader.sample_histogram(channel=channel, z=z)
+            try:
+                return reader.sample_histogram(channel=channel, z=z)
+            except IndexError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.get("/api/datasets/{dataset_id}/spatial/summary", response_model=SpatialSummary)
     def spatial_summary(dataset_id: str) -> SpatialSummary:

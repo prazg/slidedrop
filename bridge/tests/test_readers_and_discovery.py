@@ -1003,3 +1003,193 @@ def test_registry_capabilities_and_allowlist_enforcement(tmp_path: Path) -> None
     allowlist = PathAllowlist([allowed_dir])
     with pytest.raises(PermissionError):
         open_slide_reader(ds, allowlist=allowlist)
+
+
+def _split_jpeg_tables(jpeg_bytes: bytes) -> tuple[bytes, bytes]:
+    """Split a baseline JPEG stream into (JPEGTables tag 347, abbreviated tile stream).
+
+    DQT (0xFFDB) and DHT (0xFFC4) segments move exclusively into JPEGTables so
+    decoding the tile fails unless jpegtables=kf.jpegtables is supplied.
+    """
+    assert jpeg_bytes[:2] == b"\xff\xd8"
+    pos = 2
+    tables = bytearray(b"\xff\xd8")
+    abbrev = bytearray(b"\xff\xd8")
+    n = len(jpeg_bytes)
+    while pos < n:
+        if jpeg_bytes[pos] != 0xFF:
+            raise AssertionError(f"Expected JPEG marker at offset {pos}")
+        marker = jpeg_bytes[pos : pos + 2]
+        if marker == b"\xff\xda":  # SOS: copy remainder verbatim
+            abbrev.extend(jpeg_bytes[pos:])
+            break
+        if marker == b"\xff\xd9":  # EOI
+            abbrev.extend(marker)
+            break
+        seg_len = int.from_bytes(jpeg_bytes[pos + 2 : pos + 4], "big")
+        seg = jpeg_bytes[pos : pos + 2 + seg_len]
+        if marker in (b"\xff\xdb", b"\xff\xc4"):
+            tables.extend(seg)
+        else:
+            abbrev.extend(seg)
+        pos += 2 + seg_len
+    tables.extend(b"\xff\xd9")
+    return bytes(tables), bytes(abbrev)
+
+
+def _write_tiled_jpeg_with_jpegtables(path: Path, rgb: np.ndarray, tile_size: int = 256) -> None:
+    """Write a minimal tiled JPEG RGB TIFF carrying abbreviated tiles and JPEGTables (tag 347)."""
+    import imagecodecs
+    import struct
+
+    h, w, spp = rgb.shape
+    assert h % tile_size == 0 and w % tile_size == 0 and spp == 3
+    jpegtables: bytes | None = None
+    tiles: list[bytes] = []
+    for r in range(0, h, tile_size):
+        for c in range(0, w, tile_size):
+            raw = imagecodecs.jpeg8_encode(rgb[r : r + tile_size, c : c + tile_size], level=90)
+            tbl, abbrev = _split_jpeg_tables(raw)
+            if jpegtables is None:
+                jpegtables = tbl
+            tiles.append(abbrev)
+    assert jpegtables is not None
+
+    # Build a classic little-endian TIFF with 14 sorted IFD entries including tag 347 (JPEGTables)
+    out = bytearray(b"II\x2a\x00\x08\x00\x00\x00")
+    num_entries = 14
+    ifd_offset = len(out)
+    data_offset = ifd_offset + 2 + num_entries * 12 + 4
+    ext = bytearray()
+
+    def _alloc(blob: bytes) -> int:
+        nonlocal data_offset
+        if len(ext) % 2:
+            ext.append(0)
+        off = data_offset + len(ext)
+        ext.extend(blob)
+        return off
+
+    bps_off = _alloc(struct.pack("<HHH", 8, 8, 8))
+    ycbcr_off = _alloc(struct.pack("<HH", 2, 2))
+    tables_off = _alloc(jpegtables)
+    tile_bytecounts = [len(t) for t in tiles]
+    tile_offsets = [_alloc(t) for t in tiles]
+    offsets_off = _alloc(struct.pack(f"<{len(tiles)}I", *tile_offsets))
+    counts_off = _alloc(struct.pack(f"<{len(tiles)}I", *tile_bytecounts))
+
+    # IFD tags MUST be sorted by numeric tag ID
+    entries = [
+        (256, 4, 1, w),                                  # ImageWidth
+        (257, 4, 1, h),                                  # ImageLength
+        (258, 3, 3, bps_off),                            # BitsPerSample
+        (259, 3, 1, 7),                                  # Compression = JPEG (7)
+        (262, 3, 1, 6),                                  # Photometric = YCbCr (6)
+        (277, 3, 1, spp),                                # SamplesPerPixel
+        (284, 3, 1, 1),                                  # PlanarConfiguration = contig
+        (322, 4, 1, tile_size),                          # TileWidth
+        (323, 4, 1, tile_size),                          # TileLength
+        (324, 4, len(tiles), offsets_off),               # TileOffsets
+        (325, 4, len(tiles), counts_off),                # TileByteCounts
+        (347, 7, len(jpegtables), tables_off),           # JPEGTables
+        (530, 3, 2, ycbcr_off),                          # YCbCrSubSampling
+        (531, 3, 1, 1),                                  # YCbCrPositioning
+    ]
+    assert len(entries) == num_entries
+    out.extend(struct.pack("<H", num_entries))
+    for tag, typ, cnt, val in entries:
+        out.extend(struct.pack("<HHII", tag, typ, cnt, val))
+    out.extend(struct.pack("<I", 0))  # next IFD = 0
+    out.extend(ext)
+    path.write_bytes(out)
+
+
+def test_tiff_tiled_jpeg_and_lzw_decode_fast_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    # 1. Tiled JPEG RGB TIFF with shared JPEGTables (tag 347) and abbreviated tile streams
+    jpeg_path = tmp_path / "tiled_jpeg.tif"
+    rgb = np.zeros((512, 512, 3), dtype=np.uint8)
+    yy, xx = np.mgrid[0:512, 0:512]
+    rgb[..., 0] = (xx % 256).astype(np.uint8)
+    rgb[..., 1] = (yy % 256).astype(np.uint8)
+    rgb[..., 2] = 160
+    _write_tiled_jpeg_with_jpegtables(jpeg_path, rgb, tile_size=256)
+    with tifffile.TiffFile(jpeg_path) as tf:
+        assert tf.pages[0].jpegtables is not None
+
+    jpg_reader = TiffNativeReader(jpeg_path)
+    try:
+        def _fail_cached(*_args: object, **_kwargs: object) -> np.ndarray:
+            raise AssertionError("_get_cached_page should not be called on tiled JPEG fast path")
+
+        monkeypatch.setattr(jpg_reader, "_get_cached_page", _fail_cached)
+        tile = jpg_reader.read_tile(level=0, col=1, row=1)
+        assert tile.media_type == "image/png"
+        arr = np.asarray(Image.open(io.BytesIO(tile.payload)))
+        assert arr.shape[:2] == (256, 256)
+        assert int(arr[..., 2].mean()) == pytest.approx(160.0, abs=8.0)
+    finally:
+        jpg_reader.close()
+
+    # 2. Tiled LZW uint16 TIFF decoded directly via imagecodecs fast path
+    lzw_path = tmp_path / "tiled_lzw.ome.tif"
+    plane = ((yy * 64 + xx * 16) % 65535).astype(np.uint16)
+    tifffile.imwrite(
+        lzw_path,
+        plane,
+        photometric="minisblack",
+        tile=(256, 256),
+        compression="lzw",
+    )
+    lzw_reader = TiffNativeReader(lzw_path)
+    try:
+        def _fail_lzw_cached(*_args: object, **_kwargs: object) -> np.ndarray:
+            raise AssertionError("_get_cached_page should not be called on tiled LZW fast path")
+
+        monkeypatch.setattr(lzw_reader, "_get_cached_page", _fail_lzw_cached)
+        tile = lzw_reader.read_tile(level=0, col=1, row=0)
+        assert tile.media_type == "application/octet-stream"
+        dec = np.frombuffer(tile.payload, dtype="<u2").reshape(tile.height, tile.width)
+        np.testing.assert_array_equal(dec, plane[0:256, 256:512])
+    finally:
+        lzw_reader.close()
+
+
+def test_discovery_visium_hd_space_ranger_3_without_top_level_spatial(tmp_path: Path) -> None:
+    vhd = tmp_path / "sr3_visium_hd"
+    b8 = vhd / "binned_outputs" / "square_008um" / "spatial"
+    b16 = vhd / "binned_outputs" / "square_016um" / "spatial"
+    b8.mkdir(parents=True)
+    b16.mkdir(parents=True)
+
+    # No top-level spatial/ directory at all
+    assert not (vhd / "spatial").exists()
+    Image.fromarray(np.full((128, 128, 3), 180, dtype=np.uint8)).save(b8 / "tissue_hires_image.png")
+    (b8 / "scalefactors_json.json").write_text(
+        json.dumps(
+            {
+                "tissue_hires_scalef": 0.25,
+                "tissue_lowres_scalef": 0.05,
+                "spot_diameter_fullres": 16.0,
+                "microns_per_pixel": 0.5,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (b8 / "tissue_positions.parquet").write_bytes(b"PAR1")
+    (b16 / "tissue_positions.parquet").write_bytes(b"PAR1")
+
+    datasets = discover_local_datasets(
+        PathAllowlist([vhd]), capabilities=probe_reader_capabilities()
+    )
+    assert len(datasets) == 1
+    ds = datasets[0]
+    assert ds.primary_path == (b8 / "tissue_hires_image.png").resolve()
+    assert ds.spatial is not None
+    assert ds.spatial.kind == "visium-hd"
+    assert ds.spatial.scale_factor_to_image == pytest.approx(0.25)
+    assert set(ds.spatial.tissue_positions_paths.keys()) == {"square_008um", "square_016um"}
+    assert float(ds.extra_metadata["mppX"]) == pytest.approx(2.0)

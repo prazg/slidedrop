@@ -56,7 +56,7 @@ Common flags:
 - `--demo-dir <dir>` — Override cache directory for generated demo datasets (default: `~/.cache/slidedrop-bridge/demo`).
 - `--serve-ui` — Serve the built `dist/` bundle from the same `127.0.0.1` origin with COOP/COEP/CORP isolation headers (recommended for Safari and offline-capable same-origin sessions).
 - `--ui-dir <dir>` — Path to the built SlideDrop `dist/` directory (auto-detected if present at repo root).
-- `--open` — Open `http://127.0.0.1:<port>/#bridge=1&token=<token>` in the default browser.
+- `--open` — Open `http://127.0.0.1:<port>/#bridge=1&token=<token>` in the default browser (requires `--serve-ui`).
 - `--allow-origin <origin>` — Additional exact `Origin` allowed by CORS (repeatable; wildcards rejected).
 
 ### Instant Demo Mode
@@ -73,7 +73,7 @@ uv run --project bridge slidedrop-bridge serve --demo --serve-ui --open
 
 1. **Loopback-only binding (`127.0.0.1`):** The CLI refuses any `--host` value other than `127.0.0.1`. No network interface outside local loopback is exposed.
 2. **256-bit bearer token authentication:** Every `/api/*` request requires `Authorization: Bearer <token>` or `X-SlideDrop-Token`, verified using constant-time comparison (`secrets.compare_digest`). When launched with `--open`, the browser scrubs `#bridge=1&token=...` from `window.location.hash` immediately and keeps credentials only in tab-scoped `sessionStorage` (`slidedrop:bridge-session`), never `localStorage`.
-3. **Strict CLI path allowlist:** `PathAllowlist` canonicalizes every path with `Path.resolve()` and rejects symlinks, traversal segments, and unapproved sibling files. Passing a single file on the CLI never lists neighboring files in its parent directory.
+3. **Strict CLI path allowlist:** `PathAllowlist` resolves symlinks via `Path.resolve()` and rejects escaping symlinks, symlinked single-file companions, traversal segments, and unapproved sibling files. Passing a single file on the CLI never lists neighboring files in its parent directory.
 4. **Loopback-only CSP & CORS validation:** SlideDrop's `index.html` limits `connect-src` to `'self' http://127.0.0.1:* http://localhost:*`. The bridge accepts `Origin` headers only from loopback origins, `*.github.io`, or exact `--allow-origin` entries, and emits `Access-Control-Allow-Private-Network: true` for preflights.
 5. **Zero `/api/*` Service Worker caching:** Every `/api/*` response sends `Cache-Control: no-store`, and `public/coi-sw.js` bypasses `/api/*` paths as well as requests carrying `Authorization` or `X-SlideDrop-Token` headers.
 

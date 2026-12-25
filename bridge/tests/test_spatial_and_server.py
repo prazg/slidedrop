@@ -419,6 +419,7 @@ def test_xenium_uncalibrated_and_csv_gz_only_guards(tmp_path: Path) -> None:
     legacy_engine = SpatialDatasetEngine(legacy_paths)
     try:
         legacy_summary = legacy_engine.summary()
+        assert legacy_summary.available is False
         assert legacy_summary.has_transcripts is False
         assert legacy_summary.warning is not None
         assert "COPY (SELECT * FROM read_csv_auto('transcripts.csv.gz')) TO 'transcripts.parquet' (FORMAT PARQUET);" in legacy_summary.warning
@@ -437,6 +438,9 @@ def test_visium_hd_scaling_square_bins_lod_and_pick(tmp_path: Path) -> None:
         assert summary.bin_resolutions == ["square_008um", "square_016um"]
         assert summary.active_bin_resolution == "square_008um"
         assert summary.total_spots == 6_400
+        # scalefactors microns_per_pixel=0.5 / scale_factor_to_image=0.25 -> 2.0 um/px
+        assert summary.mpp_x == pytest.approx(2.0)
+        assert summary.mpp_y == pytest.approx(2.0)
 
         # Scale factor 0.25 maps fullres [0, 2000] to hires [0, 500]
         buf = engine.query_spots(0.0, 0.0, 500.0, 500.0, in_tissue_only=False, max_spots=1_000)
@@ -662,6 +666,9 @@ def test_ensure_demo_datasets_creates_valid_xenium_and_visium_hd(tmp_path: Path)
     visium_dir = demo_dir / "demo_visium_hd"
     hires_png = visium_dir / "spatial" / "tissue_hires_image.png"
     assert hires_png.is_file()
+    sf16_path = visium_dir / "binned_outputs" / "square_016um" / "spatial" / "scalefactors_json.json"
+    assert sf16_path.is_file()
+    assert json.loads(sf16_path.read_text(encoding="utf-8"))["spot_diameter_fullres"] == pytest.approx(64.0)
     with Image.open(hires_png) as img:
         assert img.size == (512, 512)
 
@@ -704,6 +711,61 @@ def test_cli_rejects_non_loopback_host(capsys: Any) -> None:
     assert rc != 0
     err = capsys.readouterr().err
     assert "127.0.0.1" in err
+
+
+def test_cli_open_requires_serve_ui(capsys: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    import webbrowser
+
+    opened: list[str] = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: opened.append(url) or True)
+    rc = cli_main(["serve", "--demo", "--open"])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "--serve-ui" in err
+    assert opened == []
+
+
+def test_server_index_error_returns_400_for_tile_and_histogram(tmp_path: Path) -> None:
+    class _BoundsCheckingReader(_FakeSlideReader):
+        def read_tile(
+            self,
+            level: int,
+            col: int,
+            row: int,
+            channel: int = 0,
+            z: int = 0,
+            t: int = 0,
+        ) -> TileData:
+            if level > 0:
+                raise IndexError(f"Level {level} out of range")
+            return super().read_tile(level=level, col=col, row=row, channel=channel, z=z, t=t)
+
+        def sample_histogram(self, channel: int = 0, z: int = 0) -> ChannelHistogramModel:
+            if channel > 0:
+                raise IndexError(f"Channel {channel} out of range")
+            return super().sample_histogram(channel=channel, z=z)
+
+    ds = DiscoveredDataset(
+        id="bounds-ds",
+        label="Bounds Slide",
+        format_label="OME-TIFF",
+        kind="single-slide",
+        primary_path=tmp_path / "bounds.ome.tif",
+        files=[tmp_path / "bounds.ome.tif"],
+        reader_key="tifffile",
+        reader_available=True,
+    )
+    token = "bounds-token-123"
+    app = create_app(datasets=[ds], token=token, reader_opener=lambda _ds: _BoundsCheckingReader())
+    with TestClient(app) as client:
+        auth = {"Authorization": f"Bearer {token}"}
+        r_tile = client.get("/api/datasets/bounds-ds/tile?level=99&col=0&row=0", headers=auth)
+        assert r_tile.status_code == 400
+        assert "Level 99" in r_tile.json()["detail"]
+
+        r_hist = client.get("/api/datasets/bounds-ds/histogram?channel=9&z=0", headers=auth)
+        assert r_hist.status_code == 400
+        assert "Channel 9" in r_hist.json()["detail"]
 
 
 def test_legacy_headerless_visium_csv_and_anisotropic_mpp_fallback(tmp_path: Path) -> None:

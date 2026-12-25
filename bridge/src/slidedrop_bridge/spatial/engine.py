@@ -199,8 +199,9 @@ class SpatialDatasetEngine:
             self._global_scalefactors = _read_json(self._spatial.scalefactors_json)
             mpp_raw = self._global_scalefactors.get("microns_per_pixel")
             if _is_pos_finite(mpp_raw):
-                self._mpp_x = float(mpp_raw)
-                self._mpp_y = float(mpp_raw)
+                scale = self._scale_factor()
+                self._mpp_x = float(mpp_raw) / scale
+                self._mpp_y = float(mpp_raw) / scale
             elif _is_pos_finite(self._slide_mpp_x):
                 mx = float(self._slide_mpp_x)
                 my = float(self._slide_mpp_y) if _is_pos_finite(self._slide_mpp_y) else mx
@@ -285,7 +286,8 @@ class SpatialDatasetEngine:
         total_cells = 0
         genes: list[SpatialGeneInfo] = []
 
-        if self._calibrated and (has_tx_file or has_cb or has_nb or has_cells):
+        has_any_xenium_data = has_tx_file or has_cb or has_nb or has_cells
+        if self._calibrated and has_any_xenium_data:
             con = self._connect()
             try:
                 if has_tx_file and tx_path is not None:
@@ -347,7 +349,7 @@ class SpatialDatasetEngine:
 
         summary = SpatialSummary(
             kind="xenium",
-            available=self._calibrated,
+            available=self._calibrated and has_any_xenium_data,
             warning=" ".join(warnings) if warnings else None,
             has_transcripts=has_tx_file,
             has_cell_boundaries=has_cb,

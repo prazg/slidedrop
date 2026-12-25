@@ -689,7 +689,7 @@ class TiffNativeReader:
                 return None
             fh.seek(off)
             raw = fh.read(cnt)
-            decoded, _, _ = kf.decode(raw, tile_idx)
+            decoded, _, _ = kf.decode(raw, tile_idx, jpegtables=kf.jpegtables)
             if decoded is None:
                 return None
             arr = np.asarray(decoded)

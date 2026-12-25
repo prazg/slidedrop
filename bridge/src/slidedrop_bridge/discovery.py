@@ -447,14 +447,16 @@ def _detect_visium_dir(
             consumed_files.add(safe)
             emitted.extend(ds_list)
 
-    # Hires and lowres images inside spatial/
-    if spatial_dir is not None:
-        consumed_dirs.add(spatial_dir)
+    # Hires and lowres images inside spatial/ (or Space Ranger 3.0 binned_outputs/square_*um/spatial/)
+    img_dir = spatial_dir if spatial_dir is not None else (hd_sf_fallback.parent if hd_sf_fallback is not None else None)
+    if img_dir is not None:
+        if spatial_dir is not None:
+            consumed_dirs.add(spatial_dir)
         for img_name, scalef in (
             ("tissue_hires_image.png", hires_scalef),
             ("tissue_lowres_image.png", lowres_scalef),
         ):
-            safe_img = _safe_allowed_file(spatial_dir / img_name, allowlist)
+            safe_img = _safe_allowed_file(img_dir / img_name, allowlist)
             if safe_img is None:
                 continue
             scale = scalef if scalef is not None else 1.0
@@ -473,7 +475,7 @@ def _detect_visium_dir(
                 emitted.extend(ds_list)
 
         for qc_name in _VISIUM_QC_SKIP_NAMES:
-            safe_qc = _safe_allowed_file(spatial_dir / qc_name, allowlist)
+            safe_qc = _safe_allowed_file(img_dir / qc_name, allowlist)
             if safe_qc is not None:
                 consumed_files.add(safe_qc)
 

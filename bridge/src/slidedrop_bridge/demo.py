@@ -86,6 +86,7 @@ def _marker_matches(marker_path: Path, base_dir: Path, num_transcripts: int, num
         base_dir / "demo_visium_hd" / "spatial" / "scalefactors_json.json",
         base_dir / "demo_visium_hd" / "binned_outputs" / "square_008um" / "spatial" / "tissue_positions.parquet",
         base_dir / "demo_visium_hd" / "binned_outputs" / "square_016um" / "spatial" / "tissue_positions.parquet",
+        base_dir / "demo_visium_hd" / "binned_outputs" / "square_016um" / "spatial" / "scalefactors_json.json",
     )
     return all(p.is_file() for p in required)
 
@@ -386,6 +387,18 @@ def _generate_visium_hd_demo(
     ):
         pos_path = visium_dir / "binned_outputs" / res_name / "spatial" / "tissue_positions.parquet"
         pos_path.parent.mkdir(parents=True, exist_ok=True)
+        if res_name == "square_016um":
+            (pos_path.parent / "scalefactors_json.json").write_text(
+                json.dumps(
+                    {
+                        "microns_per_pixel": 0.5,
+                        "tissue_hires_scalef": 0.25,
+                        "spot_diameter_fullres": 64.0,
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
         tmp_csv = pos_path.with_suffix(".tmp.csv")
         with tmp_csv.open("w", encoding="utf-8") as fh:
             fh.write("barcode,in_tissue,array_row,array_col,pxl_row_in_fullres,pxl_col_in_fullres\n")

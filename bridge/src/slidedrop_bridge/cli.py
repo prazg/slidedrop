@@ -55,7 +55,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Serve static SlideDrop UI with COOP/COEP headers.",
     )
     serve.add_argument("--ui-dir", type=Path, default=None, help="Path to built SlideDrop dist/ directory.")
-    serve.add_argument("--open", action="store_true", help="Open the viewer URL in the default browser.")
+    serve.add_argument("--open", action="store_true", help="Open the viewer URL in the default browser (requires --serve-ui).")
     serve.add_argument(
         "--allow-origin",
         action="append",
@@ -101,6 +101,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     if not (1 <= args.port <= 65535):
         print(f"Invalid port: {args.port} (must be 1..65535).", file=sys.stderr)
+        return 2
+
+    if args.open and not args.serve_ui:
+        print(
+            "Error: --open requires --serve-ui so SlideDrop loads and immediately "
+            "scrubs #bridge=1&token=... from browser history.",
+            file=sys.stderr,
+        )
         return 2
 
     raw_roots: list[Path] = [Path(p) for p in args.paths]

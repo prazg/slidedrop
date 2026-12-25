@@ -14,6 +14,7 @@ dependencies = [
     "numpy>=1.26",
     "pillow>=10.4",
     "tifffile>=2024.8",
+    "imagecodecs>=2024.6",
     "duckdb>=1.1",
     "pydantic>=2.7",
 ]
