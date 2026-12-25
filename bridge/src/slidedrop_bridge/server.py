@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -36,6 +37,14 @@ from slidedrop_bridge.spatial.engine import (
 )
 
 _MAX_OPEN_READERS = 8
+_logger = logging.getLogger(__name__)
+
+
+def _safe_close(resource: object) -> None:
+    try:
+        resource.close()  # type: ignore[attr-defined]
+    except Exception:
+        _logger.warning("Failed to close resource %r cleanly", resource, exc_info=True)
 
 _UI_ISOLATION_HEADERS = {
     "Cross-Origin-Opener-Policy": "same-origin",
@@ -94,10 +103,9 @@ class _ReaderPool:
                     if old_entry.refs == 0:
                         evicted_to_close.append(old_entry.reader)
 
-        for old_reader in evicted_to_close:
-            old_reader.close()
-
         try:
+            for old_reader in evicted_to_close:
+                _safe_close(old_reader)
             yield entry.reader
         finally:
             close_now = False
@@ -106,7 +114,7 @@ class _ReaderPool:
                 if entry.evicted and entry.refs == 0:
                     close_now = True
             if close_now:
-                entry.reader.close()
+                _safe_close(entry.reader)
 
     def close_all(self) -> None:
         to_close: list[BridgeSlideReader] = []
@@ -117,7 +125,7 @@ class _ReaderPool:
                 if entry.refs == 0:
                     to_close.append(entry.reader)
         for reader in to_close:
-            reader.close()
+            _safe_close(reader)
 
 
 def _tile_response(tile: TileData) -> Response:
@@ -161,14 +169,14 @@ def _parse_gene_ids(raw_values: Sequence[str]) -> list[int] | None:
                 value = int(token)
             except ValueError as exc:
                 raise HTTPException(
-                    status_code=400, detail=f"Invalid gene_ids entry: {token!r}"
+                    status_code=400, detail=f"Invalid genes entry: {token!r}"
                 ) from exc
             if value < 0:
                 raise HTTPException(
-                    status_code=400, detail=f"gene_ids entries must be non-negative: {value}"
+                    status_code=400, detail=f"genes entries must be non-negative: {value}"
                 )
             parsed.append(value)
-    return parsed
+    return parsed if parsed else None
 
 
 def _is_unsafe_ui_path(raw_path: str, decoded_path: str) -> bool:
@@ -286,7 +294,7 @@ def create_app(
                 to_close = list(engines.values())
                 engines.clear()
             for eng in to_close:
-                eng.close()
+                _safe_close(eng)
             reader_pool.close_all()
 
     app = FastAPI(title="SlideDrop Bridge", version=__version__, lifespan=lifespan)
@@ -418,7 +426,7 @@ def create_app(
     ) -> Response:
         ds = get_dataset(dataset_id)
         engine = get_engine(ds)
-        gene_ids = _parse_gene_ids(request.query_params.getlist("gene_ids"))
+        gene_ids = _parse_gene_ids(request.query_params.getlist("genes"))
         payload = engine.query_transcripts(
             xmin=xmin,
             ymin=ymin,

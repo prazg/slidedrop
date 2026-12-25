@@ -7,6 +7,7 @@ from typing import Any
 import duckdb
 import numpy as np
 import pytest
+import tifffile
 from fastapi.testclient import TestClient
 from PIL import Image
 
@@ -624,9 +625,16 @@ def test_ensure_demo_datasets_creates_valid_xenium_and_visium_hd(tmp_path: Path)
     assert (demo_dir / ".slidedrop-demo-v1.json").is_file()
 
     xenium_dir = demo_dir / "demo_xenium_run"
+    morph0 = xenium_dir / "morphology_focus" / "morphology_focus_0000.ome.tif"
+    morph1 = xenium_dir / "morphology_focus" / "morphology_focus_0001.ome.tif"
     assert (xenium_dir / "experiment.xenium").is_file()
-    assert (xenium_dir / "morphology_focus" / "morphology_focus_0000.ome.tif").is_file()
-    assert (xenium_dir / "morphology_focus" / "morphology_focus_0001.ome.tif").is_file()
+    assert morph0.is_file()
+    assert morph1.is_file()
+    with tifffile.TiffFile(morph0) as tf:
+        series = tf.series[0]
+        assert len(series.levels) == 2
+        assert series.dtype == np.uint16
+        assert series.levels[0].pages[0].is_tiled is True
 
     xenium_engine = SpatialDatasetEngine(
         SpatialPaths(
@@ -781,15 +789,48 @@ def test_legacy_headerless_visium_csv_and_anisotropic_mpp_fallback(tmp_path: Pat
         assert body["mppX"] == pytest.approx(0.25)
         assert body["mppY"] == pytest.approx(0.5)
 
-        # Comma-separated + repeated gene_ids filter and min_qv
+        # Empty genes= means no gene filter; verify min_qv=20 actually excludes low-QV rows
+        r_tx_all = client.get(
+            "/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&genes=",
+            headers=auth,
+        )
+        assert r_tx_all.status_code == 200
+        tx_all = unpack_transcripts(r_tx_all.content)
+        assert tx_all.total_in_viewport == 100
+
+        r_tx_ws = client.get(
+            "/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&genes=,%20",
+            headers=auth,
+        )
+        assert r_tx_ws.status_code == 200
+        assert unpack_transcripts(r_tx_ws.content).total_in_viewport == 100
+
+        r_tx_qv = client.get(
+            "/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&min_qv=20",
+            headers=auth,
+        )
+        assert r_tx_qv.status_code == 200
+        tx_qv = unpack_transcripts(r_tx_qv.content)
+        assert 0 < tx_qv.total_in_viewport < tx_all.total_in_viewport
+
+        r_tx_bad = client.get(
+            "/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&genes=notanint",
+            headers=auth,
+        )
+        assert r_tx_bad.status_code == 400
+        assert "genes" in r_tx_bad.json()["detail"]
+
+        # Comma-separated genes filter and min_qv
         epcam_id = next(g["id"] for g in body["genes"] if g["name"] == "EPCAM")
         cd3e_id = next(g["id"] for g in body["genes"] if g["name"] == "CD3E")
         r_tx = client.get(
-            f"/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&gene_ids={epcam_id},{cd3e_id}&min_qv=20",
+            f"/api/datasets/aniso/spatial/transcripts?xmin=0&ymin=0&xmax=1600&ymax=800&genes={epcam_id},{cd3e_id}&min_qv=20",
             headers=auth,
         )
         assert r_tx.status_code == 200
         tx = unpack_transcripts(r_tx.content)
+        assert tx.returned_count > 0
+        assert tx.total_in_viewport < tx_qv.total_in_viewport
         assert set(tx.gene_idx.tolist()).issubset({epcam_id, cd3e_id})
 
         # Truncated boundary flag when max_cells < matching cells
@@ -809,4 +850,92 @@ def test_legacy_headerless_visium_csv_and_anisotropic_mpp_fallback(tmp_path: Pat
 
         r_404 = client.get("/api/nonexistent", headers=auth)
         assert r_404.status_code == 404
+
+
+def test_server_spatial_spots_route_and_eviction_close_error_safety(tmp_path: Path) -> None:
+    visium_spatial = _make_visium_hd_fixture(tmp_path / "srv_visium_hd")
+    visium_ds = DiscoveredDataset(
+        id="vhd",
+        label="Visium HD",
+        format_label="PNG",
+        kind="visium-hd",
+        primary_path=tmp_path / "srv_visium_hd" / "spatial" / "tissue_hires_image.png",
+        files=[tmp_path / "srv_visium_hd" / "spatial" / "tissue_hires_image.png"],
+        reader_key="pillow",
+        reader_available=True,
+        spatial=visium_spatial,
+    )
+
+    extra_datasets: list[DiscoveredDataset] = [visium_ds]
+    for i in range(10):
+        extra_datasets.append(
+            DiscoveredDataset(
+                id=f"s{i}",
+                label=f"Slide {i}",
+                format_label="OME-TIFF",
+                kind="single-slide",
+                primary_path=tmp_path / f"s{i}.ome.tif",
+                files=[tmp_path / f"s{i}.ome.tif"],
+                reader_key="tiff",
+                reader_available=True,
+            )
+        )
+
+    class _FlakyCloseReader(_FakeSlideReader):
+        def __init__(self, ds_id: str, fail_close: bool) -> None:
+            super().__init__()
+            self.ds_id = ds_id
+            self.fail_close = fail_close
+            self.close_calls = 0
+
+        def close(self) -> None:
+            self.close_calls += 1
+            self.closed = True
+            if self.fail_close:
+                raise RuntimeError(f"close failed for {self.ds_id}")
+
+    opened: dict[str, _FlakyCloseReader] = {}
+
+    def _open(ds: DiscoveredDataset) -> _FlakyCloseReader:
+        # First evicted readers (s0, s1) fail on close()
+        reader = _FlakyCloseReader(ds.id, fail_close=(ds.id in {"s0", "s1"}))
+        opened[ds.id] = reader
+        return reader
+
+    token = "spots-evict-token"
+    app = create_app(datasets=extra_datasets, token=token, reader_opener=_open)
+    with TestClient(app) as client:
+        auth = {"Authorization": f"Bearer {token}"}
+
+        r_spots = client.get(
+            "/api/datasets/vhd/spatial/spots?xmin=0&ymin=0&xmax=500&ymax=500&in_tissue_only=false&max_spots=6400",
+            headers=auth,
+        )
+        assert r_spots.status_code == 200
+        assert r_spots.headers["content-type"] == "application/octet-stream"
+        decoded_all = unpack_spots(r_spots.content)
+        assert decoded_all.is_square_bin is True
+        assert decoded_all.subsampled is False
+        assert decoded_all.total_in_viewport == 6_400
+        assert decoded_all.spot_radius_px == pytest.approx(4.0)
+
+        r_spots_in = client.get(
+            "/api/datasets/vhd/spatial/spots?xmin=0&ymin=0&xmax=500&ymax=500&in_tissue_only=true&bin_resolution=square_008um",
+            headers=auth,
+        )
+        assert r_spots_in.status_code == 200
+        decoded_in = unpack_spots(r_spots_in.content)
+        assert decoded_in.total_in_viewport == 4_800
+
+        # Open 10 slides (LRU max_size=8): s0 and s1 are evicted and raise inside close()
+        for i in range(10):
+            r = client.get(f"/api/datasets/s{i}/metadata", headers=auth)
+            assert r.status_code == 200
+
+        assert opened["s0"].close_calls == 1
+        assert opened["s1"].close_calls == 1
+
+    # Shutdown still closes every remaining open reader cleanly despite earlier close() errors
+    for i in range(2, 10):
+        assert opened[f"s{i}"].close_calls == 1
 

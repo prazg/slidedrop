@@ -119,11 +119,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         return 2
 
     # Lazy imports so server/spatial/demo stay decoupled from optional discovery/reader modules.
-    from slidedrop_bridge.discovery import discover_datasets
-    from slidedrop_bridge.readers.registry import open_reader, probe_capabilities
+    from slidedrop_bridge.discovery import discover_local_datasets
+    from slidedrop_bridge.readers.registry import (
+        open_slide_reader,
+        probe_reader_capabilities,
+    )
 
-    capabilities = probe_capabilities()
-    datasets = discover_datasets(allowlist, capabilities=capabilities)
+    capabilities = probe_reader_capabilities()
+    datasets = discover_local_datasets(allowlist, capabilities=capabilities)
     token = args.token if args.token else generate_session_token()
 
     ui_dir: Path | None = None
@@ -142,7 +145,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         token=token,
         allowed_origins=args.allow_origin,
         ui_dir=ui_dir,
-        reader_opener=open_reader,
+        reader_opener=lambda ds: open_slide_reader(ds, allowlist=allowlist),
         capabilities=capabilities,
         allowed_roots_count=len(allowlist),
     )
