@@ -42,8 +42,10 @@ function createMockWebGL2() {
   let currentProgram: object | null = null;
   let currentArrayBuffer: object | null = null;
   let currentBlendEnabled = false;
-  let currentBlendSrc = 0;
-  let currentBlendDst = 0;
+  let currentBlendSrcRgb = 0;
+  let currentBlendDstRgb = 0;
+  let currentBlendSrcAlpha = 0;
+  let currentBlendDstAlpha = 0;
 
   function setUniform(loc: object | null, values: number[]) {
     if (!loc) return;
@@ -70,6 +72,7 @@ function createMockWebGL2() {
     UNSIGNED_BYTE: 0x1401,
     COLOR_BUFFER_BIT: 0x4000,
     BLEND: 0x0be2,
+    ONE: 1,
     SRC_ALPHA: 0x0302,
     ONE_MINUS_SRC_ALPHA: 0x0303,
     POINTS: 0x0000,
@@ -165,9 +168,19 @@ function createMockWebGL2() {
       if (cap === 0x0be2) currentBlendEnabled = false;
     }),
     blendFunc: vi.fn((src: number, dst: number) => {
-      currentBlendSrc = src;
-      currentBlendDst = dst;
+      currentBlendSrcRgb = src;
+      currentBlendDstRgb = dst;
+      currentBlendSrcAlpha = src;
+      currentBlendDstAlpha = dst;
     }),
+    blendFuncSeparate: vi.fn(
+      (srcRgb: number, dstRgb: number, srcAlpha: number, dstAlpha: number) => {
+        currentBlendSrcRgb = srcRgb;
+        currentBlendDstRgb = dstRgb;
+        currentBlendSrcAlpha = srcAlpha;
+        currentBlendDstAlpha = dstAlpha;
+      }
+    ),
     drawArrays: vi.fn((mode: number, first: number, count: number) => {
       const progUniforms = currentProgram ? uniformValuesByProg.get(currentProgram) : undefined;
       const cloned = new Map<string, number[]>();
@@ -198,7 +211,13 @@ function createMockWebGL2() {
     draws,
     bufferUploads,
     shaderSources,
-    getBlendState: () => ({ currentBlendEnabled, currentBlendSrc, currentBlendDst }),
+    getBlendState: () => ({
+      currentBlendEnabled,
+      currentBlendSrcRgb,
+      currentBlendDstRgb,
+      currentBlendSrcAlpha,
+      currentBlendDstAlpha,
+    }),
     resetHistory: () => {
       draws.length = 0;
       bufferUploads.length = 0;
@@ -309,10 +328,19 @@ describe('WebGLSpatialOverlay', () => {
     expect(mock.spies.clearColor).toHaveBeenCalledWith(0, 0, 0, 0);
     expect(mock.spies.clear).toHaveBeenCalledWith(mock.spies.COLOR_BUFFER_BIT);
     expect(mock.spies.enable).toHaveBeenCalledWith(mock.spies.BLEND);
-    expect(mock.spies.blendFunc).toHaveBeenCalledWith(
+    expect(mock.spies.blendFuncSeparate).toHaveBeenCalledWith(
       mock.spies.SRC_ALPHA,
+      mock.spies.ONE_MINUS_SRC_ALPHA,
+      mock.spies.ONE,
       mock.spies.ONE_MINUS_SRC_ALPHA
     );
+    expect(mock.getBlendState()).toEqual({
+      currentBlendEnabled: true,
+      currentBlendSrcRgb: mock.spies.SRC_ALPHA,
+      currentBlendDstRgb: mock.spies.ONE_MINUS_SRC_ALPHA,
+      currentBlendSrcAlpha: mock.spies.ONE,
+      currentBlendDstAlpha: mock.spies.ONE_MINUS_SRC_ALPHA,
+    });
 
     overlay.dispose();
   });
