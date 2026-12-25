@@ -71,8 +71,25 @@ jobs:
         with:
           path: dist
 
+  python-bridge-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python bridge dependencies
+        run: uv sync --project bridge --extra dev
+
+      - name: Run Python bridge test suite
+        run: uv run --project bridge pytest
+
   deploy:
-    needs: build-and-test
+    needs: [build-and-test, python-bridge-tests]
     runs-on: ubuntu-latest
     environment:
       name: github-pages

@@ -9,7 +9,7 @@ Open gigapixel whole-slide images (`.svs`, `.ndpi`, `.mrxs`, `.scn`, `.bif`, `.d
 SlideDrop runs exclusively inside your browser sandbox:
 
 - **Direct disk streaming:** Files are read lazily on demand using `File.slice()` and Emscripten `WORKERFS` inside dedicated Web Workers. Multi-gigabyte slides are never uploaded or loaded wholesale into RAM.
-- **Strict Content Security Policy (CSP):** `index.html` enforces `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';`. Any outbound network request to a third-party domain is blocked by the browser itself.
+- **Strict Content Security Policy (CSP):** `index.html` enforces `default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' http://127.0.0.1:* http://localhost:*; img-src 'self' blob: data:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline';`. Any outbound network request to a remote third-party domain is blocked by the browser itself; only optional loopback connections to your own `127.0.0.1` / `localhost` companion bridge are permitted.
 - **Zero external dependencies at runtime:** No external CDNs, remote fonts, analytics, crash reporters, or cloud tile servers.
 - **Verify it yourself:**
   1. Open DevTools → **Network** tab, drop a slide or run a demo, and confirm **0 bytes uploaded** and zero external origins requested.
@@ -51,6 +51,31 @@ These formats cannot be decoded directly inside the browser. When dropped, Slide
 | **Leica LIF (`.lif`)** | `bioformats2raw input.lif output.zarr`<br>`bfconvert input.lif series_%s.ome.tif`<br>Or QuPath → *Export OME-TIFF* |
 | **Nikon ND2 (`.nd2`)** | `bioformats2raw input.nd2 output.zarr`<br>`bfconvert -tilex 512 -tiley 512 input.nd2 output.ome.tif`<br>Or QuPath → *Export OME-TIFF* |
 
+## Optional Local Companion Bridge (`127.0.0.1`)
+
+For proprietary formats (`.czi`, `.isyntax`, `.vsi`), native OpenSlide/TIFF decoding, and DuckDB-backed spatial transcriptomics overlays (10x Xenium transcripts, cell/nucleus boundaries, click-to-inspect cell cards, and Visium / Visium HD spot binning), SlideDrop ships an optional Python companion bridge in [`bridge/`](./bridge/README.md).
+
+- **Strictly loopback-only:** Binds exclusively to `127.0.0.1`, authenticates every `/api/*` request with a 256-bit bearer token, and restricts access to paths explicitly passed on the CLI.
+- **No `/api/*` caching & scrubbed URL tokens:** `coi-sw.js` never caches `/api/*` or authenticated requests, `#bridge=1&token=...` is scrubbed immediately from `window.location.hash`, and credentials stay in tab-scoped `sessionStorage`.
+- **Optional reader extras:** Install only what you need via `uv sync --project bridge --extra <extra>` where `<extra>` is `vsi`, `czi`, `isyntax`, `openslide`, or `all`.
+
+```bash
+# Install core bridge dependencies
+uv sync --project bridge
+
+# Optional proprietary reader extras (example: all)
+uv sync --project bridge --extra all
+
+# Build frontend, generate Xenium + Visium HD demo datasets, and launch same-origin UI
+npm run build
+uv run --project bridge slidedrop-bridge serve --demo --serve-ui --open
+
+# Or serve your own local slide folders / files
+uv run --project bridge slidedrop-bridge serve /path/to/slides --serve-ui --open
+```
+
+See [`bridge/README.md`](./bridge/README.md) for full CLI options, optional reader matrices, and security architecture details.
+
 ## Browser Support
 
 | Tier | Browsers | Notes |
@@ -78,8 +103,11 @@ npm test
 # Build production bundle to dist/
 npm run build
 
-# Run live Chromium E2E suite against built dist/ (Playwright)
+# Run live Chromium E2E suite against built dist/ and live Python bridge (Playwright)
 npm run test:e2e
+
+# Run Python companion bridge tests
+uv run --project bridge pytest
 
 # Opt-in real-slide smoke test (dry-run offline check)
 npm run test:real-slides -- --dry-run
@@ -92,7 +120,7 @@ npm run test:real-slides
 
 1. Push this repository to GitHub (default branch `main`).
 2. Navigate to **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
-3. The included workflow (`.github/workflows/deploy.yml`) runs `npm ci`, `npm run typecheck`, `npm test`, builds `dist/` with `VITE_BASE_PATH="/<repo>/"`, verifies all required WASM and LGPL-2.1 compliance artifacts, and deploys to GitHub Pages.
+3. The included workflow (`.github/workflows/deploy.yml`) runs both `build-and-test` (`npm ci`, `npm run typecheck`, `npm test`, `npm run build` with `VITE_BASE_PATH="/<repo>/"`, and asset/LGPL-2.1 verification) and `python-bridge-tests` (`uv sync --project bridge --extra dev` + `uv run --project bridge pytest`) before deploying to GitHub Pages.
 
 ## Keyboard Shortcuts
 
@@ -105,6 +133,7 @@ npm run test:real-slides
 | `V` | Pan tool |
 | `D` | Distance ruler tool (click vertices, double-click or `Enter` to finish) |
 | `A` | Area polygon tool (click vertices, double-click or `Enter` to close) |
+| `P` | Spatial cell/spot inspect tool (when bridge spatial overlays are available) |
 | `+` / `-` | Zoom in / zoom out |
 | `0` / `F` | Fit slide to viewport |
 | `1` | Zoom to 1:1 native pixel resolution |
