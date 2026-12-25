@@ -86,7 +86,7 @@ jobs:
         run: uv sync --project bridge --extra dev
 
       - name: Run Python bridge test suite
-        run: uv run --project bridge pytest
+        run: uv run --directory bridge pytest
 
   deploy:
     needs: [build-and-test, python-bridge-tests]

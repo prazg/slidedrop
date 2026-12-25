@@ -172,6 +172,24 @@ function parseLeadingCount(text: string): number {
   return Number.parseInt(match[1].replace(/,/g, ''), 10);
 }
 
+async function getCachedApiUrls(page: Page): Promise<string[]> {
+  return await page.evaluate(async () => {
+    const apiCached: string[] = [];
+    const cacheNames = await caches.keys();
+    for (const name of cacheNames) {
+      const cache = await caches.open(name);
+      const keys = await cache.keys();
+      for (const req of keys) {
+        const pathname = new URL(req.url).pathname;
+        if (/\/api(\/|$)/.test(pathname)) {
+          apiCached.push(req.url);
+        }
+      }
+    }
+    return apiCached;
+  });
+}
+
 test.describe('SlideDrop Phase 2 live Python bridge E2E', () => {
   test.describe.configure({ mode: 'serial' });
 
@@ -340,10 +358,15 @@ test.describe('SlideDrop Phase 2 live Python bridge E2E', () => {
     await page.keyboard.press('Escape');
     await expect(modal).toBeHidden();
 
-    // Verify Service Worker activates and caches zero /api/* URLs
-    const swInfo = await page.evaluate(async () => {
+    // Wait for SW activation AND active controller claim before probing /api/*
+    const swInfo = await page.evaluate(async (token) => {
       if (!('serviceWorker' in navigator)) {
-        return { state: 'unsupported', apiCached: [] as string[] };
+        return {
+          state: 'unsupported',
+          controlled: false,
+          healthStatus: 0,
+          datasetsStatus: 0,
+        };
       }
       const reg = await navigator.serviceWorker.ready;
       const active = reg.active;
@@ -358,25 +381,39 @@ test.describe('SlideDrop Phase 2 live Python bridge E2E', () => {
           active.addEventListener('statechange', onChange);
         });
       }
-      const apiCached: string[] = [];
-      const cacheNames = await caches.keys();
-      for (const name of cacheNames) {
-        const cache = await caches.open(name);
-        const keys = await cache.keys();
-        for (const req of keys) {
-          const pathname = new URL(req.url).pathname;
-          if (/\/api(\/|$)/.test(pathname)) {
-            apiCached.push(req.url);
-          }
-        }
+      if (!navigator.serviceWorker.controller) {
+        await new Promise<void>((resolve, reject) => {
+          const timer = window.setTimeout(() => {
+            navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+            reject(new Error('Timed out waiting for Service Worker to control page'));
+          }, 10_000);
+          const onControllerChange = () => {
+            window.clearTimeout(timer);
+            navigator.serviceWorker.removeEventListener('controllerchange', onControllerChange);
+            resolve();
+          };
+          navigator.serviceWorker.addEventListener('controllerchange', onControllerChange);
+        });
       }
+
+      // Issue live authenticated /api/* fetches through the active SW controller
+      const headers = { Authorization: `Bearer ${token}` };
+      const [healthRes, datasetsRes] = await Promise.all([
+        fetch('/api/health', { headers }),
+        fetch('/api/datasets', { headers }),
+      ]);
       return {
         state: active?.state ?? 'none',
-        apiCached,
+        controlled: navigator.serviceWorker.controller !== null,
+        healthStatus: healthRes.status,
+        datasetsStatus: datasetsRes.status,
       };
-    });
+    }, E2E_TOKEN);
     expect(swInfo.state).toBe('activated');
-    expect(swInfo.apiCached).toEqual([]);
+    expect(swInfo.controlled).toBe(true);
+    expect(swInfo.healthStatus).toBe(200);
+    expect(swInfo.datasetsStatus).toBe(200);
+    expect(await getCachedApiUrls(page)).toEqual([]);
 
     assertGuardsClean();
   });
@@ -644,6 +681,13 @@ test.describe('SlideDrop Phase 2 live Python bridge E2E', () => {
     expect(pngBytes.length).toBeGreaterThan(1000);
     // Verify PNG magic signature (89 50 4E 47 0D 0A 1A 0A)
     expect(pngBytes.subarray(0, 8).toString('hex')).toBe('89504e470d0a1a0a');
+
+    // Re-verify after all live SW-controlled tile/spatial/pick API calls that zero /api/* URLs were cached
+    const stillControlled = await page.evaluate(
+      () => 'serviceWorker' in navigator && navigator.serviceWorker.controller !== null
+    );
+    expect(stillControlled).toBe(true);
+    expect(await getCachedApiUrls(page)).toEqual([]);
 
     assertGuardsClean();
   });

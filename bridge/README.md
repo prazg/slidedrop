@@ -80,5 +80,5 @@ uv run --project bridge slidedrop-bridge serve --demo --serve-ui --open
 ## Running Tests
 
 ```bash
-uv run --project bridge pytest -v
+uv run --directory bridge pytest -v
 ```
