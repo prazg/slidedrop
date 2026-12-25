@@ -27,7 +27,10 @@ interface WindowWithDirectoryPicker extends Window {
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  if (tag === 'INPUT') {
+    return (target as HTMLInputElement).type.toLowerCase() !== 'checkbox';
+  }
+  return tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
 export function App() {
