@@ -227,7 +227,12 @@ def test_tiff_brightfield_legacy_pyramid_aperio_svs_and_qptiff(tmp_path: Path) -
             metadata=None,
         )
         tw.write(rgb[::2, ::2], photometric="rgb", tile=(128, 128), metadata=None)
-        tw.write(label_img, photometric="rgb", description="label 96x64", metadata=None)
+        tw.write(
+            label_img,
+            photometric="rgb",
+            description="Aperio Image Library v12.0\nlabel 96x64",
+            metadata=None,
+        )
 
     reader = TiffNativeReader(svs_path)
     try:
@@ -478,6 +483,44 @@ def test_discovery_visium_hires_and_visium_hd_nested_bins(tmp_path: Path) -> Non
     assert vhd_hires[0].spatial.scale_factor_to_image == pytest.approx(0.25)
     assert float(vhd_hires[0].extra_metadata["mppX"]) == pytest.approx(2.0)
 
+    # Visium HD where top-level scalefactors_json.json lacks microns_per_pixel and has a
+    # different spot_diameter_fullres than binned_outputs/square_008um/spatial/scalefactors_json.json
+    vhd_mismatch = tmp_path / "visium_hd_mismatch"
+    (vhd_mismatch / "spatial").mkdir(parents=True)
+    (vhd_mismatch / "spatial" / "scalefactors_json.json").write_text(
+        json.dumps(
+            {
+                "tissue_hires_scalef": 0.2,
+                "tissue_lowres_scalef": 0.05,
+                "spot_diameter_fullres": 64.0,  # differs from 8um bin's 16.0!
+            }
+        ),
+        encoding="utf-8",
+    )
+    b8 = vhd_mismatch / "binned_outputs" / "square_008um" / "spatial"
+    b8.mkdir(parents=True)
+    (b8 / "tissue_positions.parquet").write_bytes(b"PAR1")
+    (b8 / "scalefactors_json.json").write_text(
+        json.dumps(
+            {
+                "tissue_hires_scalef": 0.2,
+                "tissue_lowres_scalef": 0.05,
+                "spot_diameter_fullres": 16.0,  # 8.0 / 16.0 = 0.5 um/px
+            }
+        ),
+        encoding="utf-8",
+    )
+    mm_full = vhd_mismatch / "tissue_fullres.tif"
+    with tifffile.TiffWriter(mm_full) as tw:
+        tw.write(np.zeros((64, 64, 3), dtype=np.uint8), photometric="rgb", metadata=None)
+
+    mm_datasets = discover_local_datasets(
+        PathAllowlist([vhd_mismatch]), capabilities=probe_reader_capabilities()
+    )
+    assert len(mm_datasets) == 1
+    assert float(mm_datasets[0].extra_metadata["mppX"]) == pytest.approx(0.5)
+    assert mm_datasets[0].extra_metadata["calibrationSource"] == "visium-hd-bin-size"
+
 
 def test_discovery_review_focus_2_single_vsi_allowlist_isolation(tmp_path: Path) -> None:
     vsi_file = tmp_path / "slide.vsi"
@@ -698,6 +741,37 @@ def test_mocked_czi_reader_and_scene_filtering(tmp_path: Path) -> None:
     finally:
         bf_reader.close()
 
+    # Raw JPEG bytes attachment decoded via Pillow -> real dimensions & valid PNG bytes
+    import io
+
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (48, 32), (10, 200, 30)).save(jpeg_buf, format="JPEG")
+    jpeg_bytes = jpeg_buf.getvalue()
+
+    class FakeJpegCziDoc(FakeCziDoc):
+        def read_attachment(self, name: str) -> bytes:
+            return jpeg_bytes
+
+    jpeg_czi = CziReader(czi_path, scene_index=0, backend=SimpleNamespace(open_czi=lambda p: FakeJpegCziDoc()))
+    try:
+        j_assoc = jpeg_czi.read_associated("Label")
+        assert j_assoc is not None
+        assert j_assoc.media_type == "image/png"
+        assert j_assoc.width == 48 and j_assoc.height == 32
+        assert j_assoc.payload.startswith(b"\x89PNG")
+    finally:
+        jpeg_czi.close()
+
+    class FakeBadBytesCziDoc(FakeCziDoc):
+        def read_attachment(self, name: str) -> bytes:
+            return b"not-an-image"
+
+    bad_czi = CziReader(czi_path, scene_index=0, backend=SimpleNamespace(open_czi=lambda p: FakeBadBytesCziDoc()))
+    try:
+        assert bad_czi.read_associated("Label") is None
+    finally:
+        bad_czi.close()
+
 
 def test_mocked_vsi_reader_and_scene_filtering(tmp_path: Path) -> None:
     vsi_path = tmp_path / "brain.vsi"
@@ -820,6 +894,33 @@ def test_mocked_isyntax_reader(tmp_path: Path) -> None:
     assert macro is not None and macro.media_type == "image/png"
     reader.close()
     assert closed is True
+
+    # Raw JPEG bytes returned by pyisyntax read_macro_image / read_label_image
+    import io
+
+    jpeg_buf = io.BytesIO()
+    Image.new("RGB", (64, 36), (120, 60, 240)).save(jpeg_buf, format="JPEG")
+    jpeg_bytes = jpeg_buf.getvalue()
+
+    class FakeJpegISyntax(FakeISyntax):
+        def read_macro_image(self) -> bytes:
+            return jpeg_bytes
+
+        def read_label_image(self) -> bytes:
+            return b"corrupt-bytes"
+
+    jpeg_reader = IsyntaxReader(
+        isyn_path, backend=SimpleNamespace(ISyntax=SimpleNamespace(open=lambda p: FakeJpegISyntax()))
+    )
+    try:
+        j_macro = jpeg_reader.read_associated("macro")
+        assert j_macro is not None
+        assert j_macro.media_type == "image/png"
+        assert j_macro.width == 64 and j_macro.height == 36
+        assert j_macro.payload.startswith(b"\x89PNG")
+        assert jpeg_reader.read_associated("label") is None
+    finally:
+        jpeg_reader.close()
 
 
 def test_mocked_openslide_reader_level0_coord_conversion(tmp_path: Path) -> None:

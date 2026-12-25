@@ -20,6 +20,7 @@ from slidedrop_bridge.readers.base import (
     build_synthetic_pyramid_dims,
     compute_channel_histogram,
     convert_length_to_um,
+    decode_bytes_to_png_tile,
     default_channel_color,
     encode_raw_tile,
     is_associated_scene_name,
@@ -408,14 +409,7 @@ class CziReader:
         if raw is None:
             return None
         if isinstance(raw, (bytes, bytearray)):
-            return TileData(
-                width=0,
-                height=0,
-                channels=4,
-                dtype="uint8",
-                media_type="image/png",
-                payload=bytes(raw),
-            )
+            return decode_bytes_to_png_tile(raw)
         arr = np.asarray(raw)
         if arr.ndim == 3 and arr.shape[2] >= 3:
             arr = arr[..., [2, 1, 0]]

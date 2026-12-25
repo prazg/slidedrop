@@ -248,9 +248,6 @@ def _is_associated_page(page: tifffile.TiffPage, is_qptiff: bool) -> str | None:
             return str(img_type).strip().lower()
         return None
     lower = desc.lower()
-    if "aperio" in lower:
-        # First Aperio page is the full-res image, not associated.
-        return None
     for kw in _ASSOC_DESC_KEYWORDS:
         if re.search(rf"\b{kw}\b", lower):
             return kw

@@ -17,6 +17,7 @@ from slidedrop_bridge.models import (
 from slidedrop_bridge.readers.base import (
     ReaderUnavailableError,
     compute_channel_histogram,
+    decode_bytes_to_png_tile,
     make_png_tile,
     make_pyramid_levels,
     make_thumbnail_from_array,
@@ -161,14 +162,7 @@ class IsyntaxReader:
         if raw is None:
             return None
         if isinstance(raw, (bytes, bytearray)):
-            return TileData(
-                width=0,
-                height=0,
-                channels=4,
-                dtype="uint8",
-                media_type="image/png",
-                payload=bytes(raw),
-            )
+            return decode_bytes_to_png_tile(raw)
         return make_png_tile(np.asarray(raw))
 
     def sample_histogram(self, channel: int = 0, z: int = 0) -> ChannelHistogramModel:

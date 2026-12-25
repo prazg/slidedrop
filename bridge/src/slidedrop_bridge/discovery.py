@@ -372,11 +372,20 @@ def _detect_visium_dir(
     spot_diam = _positive_float(sf_data.get("spot_diameter_fullres"))
     base_mpp = _positive_float(sf_data.get("microns_per_pixel"))
     cal_source: str | None = "scalefactors_json" if base_mpp is not None else None
-    if base_mpp is None and spot_diam is not None:
-        if is_hd and hd_bin_size_um is not None:
-            base_mpp = hd_bin_size_um / spot_diam
-            cal_source = "visium-hd-bin-size"
-        elif not is_hd:
+    if base_mpp is None:
+        if is_hd:
+            if hd_sf_fallback is not None:
+                hd_sf_data = sf_data if sf_path == hd_sf_fallback else _parse_json_dict(hd_sf_fallback)
+                hd_mpp = _positive_float(hd_sf_data.get("microns_per_pixel"))
+                if hd_mpp is not None:
+                    base_mpp = hd_mpp
+                    cal_source = "scalefactors_json"
+                elif hd_bin_size_um is not None:
+                    hd_spot_diam = _positive_float(hd_sf_data.get("spot_diameter_fullres"))
+                    if hd_spot_diam is not None:
+                        base_mpp = hd_bin_size_um / hd_spot_diam
+                        cal_source = "visium-hd-bin-size"
+        elif spot_diam is not None:
             base_mpp = 55.0 / spot_diam
             cal_source = "visium-spot-diameter"
 

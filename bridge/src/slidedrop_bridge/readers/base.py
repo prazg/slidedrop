@@ -145,6 +145,15 @@ def make_png_tile(arr: np.ndarray) -> TileData:
     )
 
 
+def decode_bytes_to_png_tile(raw: bytes | bytearray) -> TileData | None:
+    """Decode encoded image bytes (e.g., JPEG/PNG) via Pillow into a valid RGBA PNG TileData."""
+    try:
+        with Image.open(io.BytesIO(raw)) as img:
+            return make_png_tile(np.asarray(img.convert("RGBA")))
+    except Exception:
+        return None
+
+
 def encode_raw_tile(arr: np.ndarray) -> TileData:
     """Encode a 2D or 3D array as contiguous little-endian raw typed-array bytes."""
     data = np.asarray(arr)
