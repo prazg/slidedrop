@@ -4,6 +4,7 @@ export interface SnapshotOptions {
   zoom: number;
   includeScaleBar: boolean;
   activeChannels?: Array<{ name: string; color: [number, number, number] }>;
+  overlayCanvas?: HTMLCanvasElement | null;
 }
 
 const TARGET_BAR_PX = 120;
@@ -103,6 +104,10 @@ export async function exportViewportSnapshot(
   }
 
   ctx.drawImage(canvas, 0, 0, w, h);
+
+  if (opts.overlayCanvas && opts.overlayCanvas.width > 0 && opts.overlayCanvas.height > 0) {
+    ctx.drawImage(opts.overlayCanvas, 0, 0, w, h);
+  }
 
   const scale = w / Math.max(1, canvas.clientWidth || w);
   const margin = 16 * scale;
