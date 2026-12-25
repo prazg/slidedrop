@@ -100,12 +100,14 @@ export function App() {
     store.setTool,
   ]);
 
-  const handleSelectBridgeDataset = useCallback(
-    async (datasetId: string) => {
-      const activeClient = bridge.client;
-      if (!activeClient) return;
+  const openBridgeDatasetWithClient = useCallback(
+    async (
+      activeClient: NonNullable<typeof bridge.client>,
+      datasetList: typeof bridge.datasets,
+      datasetId: string
+    ) => {
       const seq = ++bridgeOpenSeqRef.current;
-      const info = bridge.datasets.find((d) => d.id === datasetId);
+      const info = datasetList.find((d) => d.id === datasetId);
       void bridge.attachSpatialForBridgeDataset(null);
       setBridgeOpeningLabel(info?.label ?? datasetId);
       store.clearError();
@@ -136,6 +138,15 @@ export function App() {
     [bridge, store]
   );
 
+  const handleSelectBridgeDataset = useCallback(
+    async (datasetId: string) => {
+      const activeClient = bridge.client;
+      if (!activeClient) return;
+      await openBridgeDatasetWithClient(activeClient, bridge.datasets, datasetId);
+    },
+    [bridge.client, bridge.datasets, openBridgeDatasetWithClient]
+  );
+
   const handleDisconnectBridge = useCallback(() => {
     bridgeOpenSeqRef.current += 1;
     setBridgeOpeningLabel(null);
@@ -153,6 +164,39 @@ export function App() {
     setBridgeOpeningLabel(null);
     void bridge.attachSpatialForBridgeDataset(null);
   }, [bridge]);
+
+  const handleConnectBridge = useCallback(
+    async (url: string, token: string): Promise<boolean> => {
+      const activeIsBridge =
+        typeof store.activeDatasetId === 'string' &&
+        store.activeDatasetId.startsWith('bridge:');
+      const previousDatasetId = activeIsBridge
+        ? store.activeDatasetId!.slice('bridge:'.length)
+        : null;
+
+      const ok = await bridge.connect(url, token);
+      if (!ok) {
+        if (activeIsBridge) {
+          cancelBridgeOpening();
+          void store.returnToLanding();
+        }
+        return false;
+      }
+
+      if (activeIsBridge && previousDatasetId) {
+        const freshClient = bridge.getClient();
+        const freshDatasets = bridge.getDatasets();
+        if (freshClient && freshDatasets.some((d) => d.id === previousDatasetId)) {
+          await openBridgeDatasetWithClient(freshClient, freshDatasets, previousDatasetId);
+        } else {
+          cancelBridgeOpening();
+          void store.returnToLanding();
+        }
+      }
+      return true;
+    },
+    [bridge, cancelBridgeOpening, openBridgeDatasetWithClient, store]
+  );
 
   const handleOpenFiles = useCallback(() => {
     fileInputRef.current?.click();
@@ -624,7 +668,7 @@ export function App() {
         baseUrl={bridge.baseUrl}
         health={bridge.health}
         error={bridge.error}
-        onConnect={bridge.connect}
+        onConnect={handleConnectBridge}
         onDisconnect={handleDisconnectBridge}
       />
 

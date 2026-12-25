@@ -65,7 +65,7 @@ export function TopBar({
   return (
     <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[#1E2636] bg-[#121722] px-3">
       {/* Left: Brand & Active Slide Info */}
-      <div className="flex min-w-0 items-center gap-2.5">
+      <div className="flex min-w-0 items-center gap-2.5 overflow-hidden">
         <button
           type="button"
           onClick={onGoHome}
@@ -83,17 +83,20 @@ export function TopBar({
         {source && (
           <>
             <div className="h-5 w-px shrink-0 bg-[#1E2636]" />
-            <div className="flex min-w-0 items-center gap-2">
+            <div className="flex min-w-0 items-center gap-2 overflow-hidden">
               <span
-                className="max-w-[14rem] truncate text-xs font-medium text-slate-100 lg:max-w-[20rem]"
+                className="min-w-0 max-w-[14rem] truncate text-xs font-medium text-slate-100 lg:max-w-[20rem]"
                 title={source.metadata.name}
               >
                 {source.metadata.name}
               </span>
-              <span className="hidden shrink-0 rounded border border-[#2B374D] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 sm:inline-block">
+              <span
+                className="hidden max-w-[110px] shrink-0 truncate rounded border border-[#2B374D] bg-[#0B0E14] px-1.5 py-0.5 font-mono text-[10px] text-cyan-300 2xl:inline-block"
+                title={source.metadata.formatLabel}
+              >
                 {source.metadata.formatLabel}
               </span>
-              <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 xl:inline-block">
+              <span className="hidden shrink-0 font-mono text-[10px] text-slate-400 2xl:inline-block">
                 {source.metadata.width.toLocaleString()} × {source.metadata.height.toLocaleString()}
               </span>
             </div>
@@ -236,8 +239,14 @@ export function TopBar({
           title={privacyTooltip}
           className="hidden items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300 sm:inline-flex"
         >
-          <ShieldCheck className="h-3.5 w-3.5" />
-          <span>Local Only · {coiStatus.offlineReady ? 'Offline Ready' : 'Zero Upload'}</span>
+          <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Local Only
+            <span className="hidden 2xl:inline">
+              {' '}
+              · {coiStatus.offlineReady ? 'Offline Ready' : 'Zero Upload'}
+            </span>
+          </span>
         </div>
 
         <button
@@ -262,20 +271,22 @@ export function TopBar({
         <button
           type="button"
           onClick={onOpenFiles}
-          title="Open local slide file(s)"
+          title="Open File(s)"
+          aria-label="Open File(s)"
           className="inline-flex items-center gap-1 rounded-md border border-[#1E2636] bg-[#0B0E14]/80 px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/40 hover:text-cyan-200"
         >
           <FileUp className="h-3.5 w-3.5" />
-          <span className="hidden xl:inline">File</span>
+          <span className="hidden 2xl:inline">File</span>
         </button>
         <button
           type="button"
           onClick={onOpenFolder}
-          title="Open local folder (OME-Zarr / Xenium / Visium)"
+          title="Open Folder"
+          aria-label="Open Folder"
           className="inline-flex items-center gap-1 rounded-md border border-[#1E2636] bg-[#0B0E14]/80 px-2 py-1 text-[11px] font-medium text-slate-200 transition hover:border-cyan-500/40 hover:text-cyan-200"
         >
           <FolderOpen className="h-3.5 w-3.5" />
-          <span className="hidden xl:inline">Folder</span>
+          <span className="hidden 2xl:inline">Folder</span>
         </button>
         <button
           type="button"

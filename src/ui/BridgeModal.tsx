@@ -33,7 +33,7 @@ const CANONICAL_READERS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'isyntax', label: 'iSyntax' },
   { key: 'vsi', label: 'VSI' },
   { key: 'openslide', label: 'OpenSlide' },
-  { key: 'tiff', label: 'TIFF' },
+  { key: 'tifffile', label: 'TIFF' },
   { key: 'raster', label: 'Raster' },
   { key: 'duckdb', label: 'DuckDB' },
 ];

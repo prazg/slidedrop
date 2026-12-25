@@ -196,16 +196,41 @@ function toErrorMessage(err: unknown): string {
   return String(err);
 }
 
-const FETCH_AFFECTING_KEYS: ReadonlyArray<keyof SpatialLayerSettings> = [
-  'showTranscripts',
-  'showCellBoundaries',
-  'showNucleusBoundaries',
-  'showSpots',
-  'selectedGeneIds',
-  'minQv',
-  'inTissueOnly',
-  'binResolution',
+export type SpatialLayerKey =
+  | 'transcripts'
+  | 'cellBoundaries'
+  | 'nucleusBoundaries'
+  | 'spots';
+
+export interface SpatialLayerMask {
+  transcripts?: boolean;
+  cellBoundaries?: boolean;
+  nucleusBoundaries?: boolean;
+  spots?: boolean;
+}
+
+const ALL_SPATIAL_LAYERS: SpatialLayerMask = {
+  transcripts: true,
+  cellBoundaries: true,
+  nucleusBoundaries: true,
+  spots: true,
+};
+
+const SPATIAL_LAYER_KEYS: ReadonlyArray<SpatialLayerKey> = [
+  'transcripts',
+  'cellBoundaries',
+  'nucleusBoundaries',
+  'spots',
 ];
+
+function numberArraysEqual(a: readonly number[], b: readonly number[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
 
 export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
   const debounceMs = options.debounceMs ?? DEFAULT_VIEWPORT_DEBOUNCE_MS;
@@ -244,7 +269,13 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
   const connectAbortRef = useRef<AbortController | null>(null);
   const spatialGenRef = useRef(0);
   const summaryAbortRef = useRef<AbortController | null>(null);
-  const viewportAbortRef = useRef<AbortController | null>(null);
+  const layerAbortRefs = useRef<Record<SpatialLayerKey, AbortController | null>>({
+    transcripts: null,
+    cellBoundaries: null,
+    nucleusBoundaries: null,
+    spots: null,
+  });
+  const pendingLayerMaskRef = useRef<SpatialLayerMask | null>(null);
   const pickAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
   const autoConnectParsedRef = useRef(false);
@@ -266,17 +297,42 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       window.clearTimeout(debounceTimerRef.current);
       debounceTimerRef.current = null;
     }
+    pendingLayerMaskRef.current = null;
   }, []);
 
-  const abortSpatialRequests = useCallback(() => {
+  const abortLayerFetch = useCallback((key: SpatialLayerKey) => {
+    layerAbortRefs.current[key]?.abort();
+    layerAbortRefs.current[key] = null;
+  }, []);
+
+  const abortAllSpatialFetches = useCallback(() => {
     clearDebounceTimer();
+    for (const key of SPATIAL_LAYER_KEYS) {
+      abortLayerFetch(key);
+    }
+  }, [abortLayerFetch, clearDebounceTimer]);
+
+  const abortSpatialRequests = useCallback(() => {
+    abortAllSpatialFetches();
     summaryAbortRef.current?.abort();
     summaryAbortRef.current = null;
-    viewportAbortRef.current?.abort();
-    viewportAbortRef.current = null;
     pickAbortRef.current?.abort();
     pickAbortRef.current = null;
-  }, [clearDebounceTimer]);
+  }, [abortAllSpatialFetches]);
+
+  const consumePendingLayers = useCallback(
+    (keys: ReadonlyArray<SpatialLayerKey>) => {
+      const pending = pendingLayerMaskRef.current;
+      if (!pending) return;
+      for (const key of keys) {
+        delete pending[key];
+      }
+      if (!SPATIAL_LAYER_KEYS.some((k) => pending[k])) {
+        clearDebounceTimer();
+      }
+    },
+    [clearDebounceTimer]
+  );
 
   const resetSpatialState = useCallback(
     (nextDatasetId: string | null) => {
@@ -303,7 +359,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
   );
 
   const fetchSpatialForViewport = useCallback(
-    (vp: ViewportSnapshot) => {
+    (vp: ViewportSnapshot, mask: SpatialLayerMask = ALL_SPATIAL_LAYERS) => {
       const activeClient = clientRef.current;
       const datasetId = activeSpatialDatasetIdRef.current;
       const summary = spatialSummaryRef.current;
@@ -316,26 +372,43 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         return;
       }
 
-      viewportAbortRef.current?.abort();
-      const controller = new AbortController();
-      viewportAbortRef.current = controller;
       const gen = spatialGenRef.current;
       const bbox = computeViewportBBox(vp);
 
+      const doTranscripts = Boolean(mask.transcripts);
+      const doCellBoundaries = Boolean(mask.cellBoundaries);
+      const doNucleusBoundaries = Boolean(mask.nucleusBoundaries);
+      const doSpots = Boolean(mask.spots);
+
       const needTranscripts =
+        doTranscripts &&
         summary.hasTranscripts &&
         settings.showTranscripts &&
         settings.selectedGeneIds.length > 0;
       const needCellBoundaries =
-        summary.hasCellBoundaries && settings.showCellBoundaries;
+        doCellBoundaries && summary.hasCellBoundaries && settings.showCellBoundaries;
       const needNucleusBoundaries =
-        summary.hasNucleusBoundaries && settings.showNucleusBoundaries;
-      const needSpots = summary.hasSpots && settings.showSpots;
+        doNucleusBoundaries &&
+        summary.hasNucleusBoundaries &&
+        settings.showNucleusBoundaries;
+      const needSpots = doSpots && summary.hasSpots && settings.showSpots;
 
-      if (!needTranscripts) setTranscripts(null);
-      if (!needCellBoundaries) setCellBoundaries(null);
-      if (!needNucleusBoundaries) setNucleusBoundaries(null);
-      if (!needSpots) setSpots(null);
+      if (doTranscripts && !needTranscripts) {
+        abortLayerFetch('transcripts');
+        setTranscripts(null);
+      }
+      if (doCellBoundaries && !needCellBoundaries) {
+        abortLayerFetch('cellBoundaries');
+        setCellBoundaries(null);
+      }
+      if (doNucleusBoundaries && !needNucleusBoundaries) {
+        abortLayerFetch('nucleusBoundaries');
+        setNucleusBoundaries(null);
+      }
+      if (doSpots && !needSpots) {
+        abortLayerFetch('spots');
+        setSpots(null);
+      }
 
       if (
         !needTranscripts &&
@@ -347,19 +420,25 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         return;
       }
 
-      const isCurrent = () =>
-        mountedRef.current &&
-        gen === spatialGenRef.current &&
-        !controller.signal.aborted;
-
-      const handleLayerError = (err: unknown) => {
-        if (!isCurrent() || isAbortError(err, controller.signal)) return;
-        setSpatialError(toErrorMessage(err));
+      const startLayer = (key: SpatialLayerKey) => {
+        abortLayerFetch(key);
+        const controller = new AbortController();
+        layerAbortRefs.current[key] = controller;
+        const isCurrent = () =>
+          mountedRef.current &&
+          gen === spatialGenRef.current &&
+          !controller.signal.aborted;
+        const handleLayerError = (err: unknown) => {
+          if (!isCurrent() || isAbortError(err, controller.signal)) return;
+          setSpatialError(toErrorMessage(err));
+        };
+        return { controller, isCurrent, handleLayerError };
       };
 
       setSpatialError(null);
 
       if (needTranscripts) {
+        const { controller, isCurrent, handleLayerError } = startLayer('transcripts');
         void activeClient
           .getSpatialTranscripts(
             datasetId,
@@ -378,6 +457,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       }
 
       if (needCellBoundaries) {
+        const { controller, isCurrent, handleLayerError } = startLayer('cellBoundaries');
         void activeClient
           .getSpatialBoundaries(
             datasetId,
@@ -395,6 +475,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       }
 
       if (needNucleusBoundaries) {
+        const { controller, isCurrent, handleLayerError } = startLayer('nucleusBoundaries');
         void activeClient
           .getSpatialBoundaries(
             datasetId,
@@ -412,6 +493,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       }
 
       if (needSpots) {
+        const { controller, isCurrent, handleLayerError } = startLayer('spots');
         void activeClient
           .getSpatialSpots(
             datasetId,
@@ -429,7 +511,28 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
           .catch(handleLayerError);
       }
     },
-    []
+    [abortLayerFetch]
+  );
+
+  const scheduleDebouncedFetch = useCallback(
+    (vp: ViewportSnapshot, mask: SpatialLayerMask) => {
+      const merged: SpatialLayerMask = { ...(pendingLayerMaskRef.current ?? {}) };
+      for (const key of SPATIAL_LAYER_KEYS) {
+        if (mask[key]) merged[key] = true;
+      }
+      if (debounceTimerRef.current !== null) {
+        window.clearTimeout(debounceTimerRef.current);
+        debounceTimerRef.current = null;
+      }
+      pendingLayerMaskRef.current = merged;
+      debounceTimerRef.current = window.setTimeout(() => {
+        debounceTimerRef.current = null;
+        const nextMask = pendingLayerMaskRef.current ?? ALL_SPATIAL_LAYERS;
+        pendingLayerMaskRef.current = null;
+        fetchSpatialForViewport(lastViewportRef.current ?? vp, nextMask);
+      }, debounceMs);
+    },
+    [debounceMs, fetchSpatialForViewport]
   );
 
   const connectInternal = useCallback(
@@ -460,6 +563,9 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       const controller = new AbortController();
       connectAbortRef.current = controller;
       const seq = ++connectSeqRef.current;
+
+      // Cancel stale spatial fetches and clear prior buffers/picks before establishing the new session.
+      resetSpatialState(null);
 
       setConnecting(true);
       setBaseUrl(validatedUrl);
@@ -531,7 +637,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         return false;
       }
     },
-    [fetchImpl]
+    [fetchImpl, resetSpatialState]
   );
 
   const connect = useCallback(
@@ -647,13 +753,9 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         return;
       }
 
-      clearDebounceTimer();
-      debounceTimerRef.current = window.setTimeout(() => {
-        debounceTimerRef.current = null;
-        fetchSpatialForViewport(vp);
-      }, debounceMs);
+      scheduleDebouncedFetch(vp, ALL_SPATIAL_LAYERS);
     },
-    [clearDebounceTimer, debounceMs, fetchSpatialForViewport]
+    [scheduleDebouncedFetch]
   );
 
   const clearPick = useCallback(() => {
@@ -672,17 +774,98 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       spatialSettingsRef.current = next;
       setSpatialSettings(next);
 
-      if (patch.binResolution !== undefined && patch.binResolution !== prev.binResolution) {
+      const binResChanged =
+        patch.binResolution !== undefined && patch.binResolution !== prev.binResolution;
+      if (binResChanged) {
         clearPick();
       }
 
-      const needsRefetch = FETCH_AFFECTING_KEYS.some((key) => patch[key] !== undefined);
-      if (needsRefetch && lastViewportRef.current) {
-        clearDebounceTimer();
-        fetchSpatialForViewport(lastViewportRef.current);
+      const showTxChanged =
+        patch.showTranscripts !== undefined && patch.showTranscripts !== prev.showTranscripts;
+      const genesChanged =
+        patch.selectedGeneIds !== undefined &&
+        !numberArraysEqual(patch.selectedGeneIds, prev.selectedGeneIds);
+      const txFilterChanged = showTxChanged || genesChanged;
+      const minQvChanged = patch.minQv !== undefined && patch.minQv !== prev.minQv;
+      const cbChanged =
+        patch.showCellBoundaries !== undefined &&
+        patch.showCellBoundaries !== prev.showCellBoundaries;
+      const nbChanged =
+        patch.showNucleusBoundaries !== undefined &&
+        patch.showNucleusBoundaries !== prev.showNucleusBoundaries;
+      const showSpotsChanged =
+        patch.showSpots !== undefined && patch.showSpots !== prev.showSpots;
+      const inTissueChanged =
+        patch.inTissueOnly !== undefined && patch.inTissueOnly !== prev.inTissueOnly;
+      const spotsChanged = showSpotsChanged || inTissueChanged || binResChanged;
+
+      const immediateMask: SpatialLayerMask = {};
+      const clearedKeys: SpatialLayerKey[] = [];
+
+      if (txFilterChanged) {
+        clearedKeys.push('transcripts');
+        if (!next.showTranscripts || next.selectedGeneIds.length === 0) {
+          abortLayerFetch('transcripts');
+          setTranscripts(null);
+        } else {
+          immediateMask.transcripts = true;
+        }
+      }
+      if (cbChanged) {
+        clearedKeys.push('cellBoundaries');
+        if (!next.showCellBoundaries) {
+          abortLayerFetch('cellBoundaries');
+          setCellBoundaries(null);
+        } else {
+          immediateMask.cellBoundaries = true;
+        }
+      }
+      if (nbChanged) {
+        clearedKeys.push('nucleusBoundaries');
+        if (!next.showNucleusBoundaries) {
+          abortLayerFetch('nucleusBoundaries');
+          setNucleusBoundaries(null);
+        } else {
+          immediateMask.nucleusBoundaries = true;
+        }
+      }
+      if (spotsChanged) {
+        clearedKeys.push('spots');
+        if (!next.showSpots) {
+          abortLayerFetch('spots');
+          setSpots(null);
+        } else {
+          immediateMask.spots = true;
+        }
+      }
+
+      if (clearedKeys.length > 0) {
+        consumePendingLayers(clearedKeys);
+      }
+
+      const vp = lastViewportRef.current;
+      if (!vp) return;
+
+      if (SPATIAL_LAYER_KEYS.some((key) => immediateMask[key])) {
+        fetchSpatialForViewport(vp, immediateMask);
+      }
+
+      if (
+        minQvChanged &&
+        !txFilterChanged &&
+        next.showTranscripts &&
+        next.selectedGeneIds.length > 0
+      ) {
+        scheduleDebouncedFetch(vp, { transcripts: true });
       }
     },
-    [clearDebounceTimer, clearPick, fetchSpatialForViewport]
+    [
+      abortLayerFetch,
+      clearPick,
+      consumePendingLayers,
+      fetchSpatialForViewport,
+      scheduleDebouncedFetch,
+    ]
   );
 
   const toggleGene = useCallback(
@@ -795,6 +978,9 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
     setError(null);
   }, []);
 
+  const getClient = useCallback(() => clientRef.current, []);
+  const getDatasets = useCallback(() => datasetsRef.current, []);
+
   // Auto-connect from URL hash fragment (scrubbing immediately) or sessionStorage.
   // Cache the parsed intent so React 18 <StrictMode> remount can cleanly retry after
   // Mount 1's simulated unmount aborts the first attempt.
@@ -898,6 +1084,8 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
     spatialError,
     connect,
     disconnect,
+    getClient,
+    getDatasets,
     refreshDatasets,
     attachSpatialForBridgeDataset,
     updateViewport,

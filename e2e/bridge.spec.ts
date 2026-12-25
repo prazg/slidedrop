@@ -572,7 +572,13 @@ test.describe('SlideDrop Phase 2 live Python bridge E2E', () => {
     let pickedCell = false;
     for (const [fx, fy] of offsets) {
       await page.mouse.click(box!.x + box!.width * fx, box!.y + box!.height * fy);
-      await expect(popover).toBeVisible({ timeout: 10_000 });
+      const visible = await popover
+        .waitFor({ state: 'visible', timeout: 5_000 })
+        .then(
+          () => true,
+          () => false
+        );
+      if (!visible) continue;
       const text = await popover.innerText();
       if (/Cell\s+cell_\d+/i.test(text) && /Top Genes/i.test(text)) {
         pickedCell = true;

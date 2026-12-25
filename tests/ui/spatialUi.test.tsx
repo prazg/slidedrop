@@ -76,7 +76,7 @@ function makeHealth(overrides: Partial<BridgeHealth> = {}): BridgeHealth {
       isyntax: { available: false, backend: null, installHint: 'pip install pyisyntax' },
       vsi: { available: false, backend: null, installHint: 'Install bioformats / java' },
       openslide: { available: true, backend: 'openslide-python' },
-      tiff: { available: true, backend: 'tifffile' },
+      tifffile: { available: true, backend: 'tifffile' },
       raster: { available: true, backend: 'pillow' },
       duckdb: { available: true, backend: 'duckdb' },
     },
@@ -666,6 +666,168 @@ describe('useBridgeStore token hygiene & lifecycle', () => {
     });
     expect(result.current.pickState).toBeNull();
   });
+
+  it('debounces minQv slider drag and fetches only transcripts (not boundaries), while toggling boundaries fetches only boundaries', async () => {
+    vi.useFakeTimers();
+    try {
+      const health = makeHealth();
+      const datasets = makeDatasets();
+      const summary = makeXeniumSummary();
+      const fetchedUrls: string[] = [];
+
+      const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        fetchedUrls.push(url);
+        if (url.endsWith('/api/health')) return jsonResponse(health);
+        if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+        if (url.includes('/spatial/summary')) return jsonResponse(summary);
+        if (url.includes('/spatial/transcripts')) {
+          return new Response(encodeTranscriptsPayload(2), {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          });
+        }
+        if (url.includes('/spatial/boundaries')) {
+          const buf = new ArrayBuffer(16);
+          const view = new DataView(buf);
+          view.setUint8(0, 0x53);
+          view.setUint8(1, 0x44);
+          view.setUint8(2, 0x42);
+          view.setUint8(3, 0x44);
+          view.setUint16(4, 1, true);
+          return new Response(buf, {
+            status: 200,
+            headers: { 'Content-Type': 'application/octet-stream' },
+          });
+        }
+        return jsonResponse({ error: 'not found' }, 404);
+      });
+
+      const { result } = renderHook(() =>
+        useBridgeStore({
+          fetchImpl: fetchMock as typeof fetch,
+          debounceMs: 120,
+          autoConnect: false,
+        })
+      );
+
+      await act(async () => {
+        await result.current.connect('http://127.0.0.1:8765', 'tok-debounce');
+        await result.current.attachSpatialForBridgeDataset('xenium-1');
+      });
+
+      act(() => {
+        result.current.updateViewport(
+          { centerX: 500, centerY: 500, zoom: 1, rotationRad: 0 },
+          800,
+          600
+        );
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(125);
+        await Promise.resolve();
+      });
+
+      fetchedUrls.length = 0;
+
+      // Enable cell boundaries -> must fetch ONLY cell boundaries, NOT transcripts
+      act(() => {
+        result.current.updateSpatialSettings({ showCellBoundaries: true });
+      });
+      await act(async () => {
+        await Promise.resolve();
+      });
+
+      expect(fetchedUrls.some((u) => u.includes('/spatial/boundaries'))).toBe(true);
+      expect(fetchedUrls.some((u) => u.includes('/spatial/transcripts'))).toBe(false);
+
+      fetchedUrls.length = 0;
+
+      // Rapid minQv drag -> 0 requests before 120ms, then 1 transcripts-only request at min_qv=35
+      act(() => {
+        result.current.updateSpatialSettings({ minQv: 25 });
+        result.current.updateSpatialSettings({ minQv: 30 });
+        result.current.updateSpatialSettings({ minQv: 35 });
+      });
+      expect(fetchedUrls).toEqual([]);
+
+      await act(async () => {
+        vi.advanceTimersByTime(119);
+        await Promise.resolve();
+      });
+      expect(fetchedUrls).toEqual([]);
+
+      await act(async () => {
+        vi.advanceTimersByTime(2);
+        await Promise.resolve();
+      });
+      expect(fetchedUrls).toHaveLength(1);
+      expect(fetchedUrls[0]).toContain('/spatial/transcripts');
+      expect(fetchedUrls[0]).toContain('min_qv=35');
+      expect(fetchedUrls.some((u) => u.includes('/spatial/boundaries'))).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('connect() cancels stale spatial requests and resets prior spatial state when reconnecting with a new token', async () => {
+    const health = makeHealth();
+    const datasets = makeDatasets();
+    const summary = makeXeniumSummary();
+    let staleTranscriptSignal: AbortSignal | undefined;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse(health);
+      if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+      if (url.includes('/spatial/summary')) return jsonResponse(summary);
+      if (url.includes('/spatial/transcripts')) {
+        staleTranscriptSignal = init?.signal ?? undefined;
+        return new Promise<Response>(() => {});
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    const { result } = renderHook(() =>
+      useBridgeStore({
+        fetchImpl: fetchMock as typeof fetch,
+        debounceMs: 0,
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.connect('http://127.0.0.1:8765', 'old-token');
+      await result.current.attachSpatialForBridgeDataset('xenium-1');
+    });
+
+    act(() => {
+      result.current.updateViewport(
+        { centerX: 500, centerY: 500, zoom: 1, rotationRad: 0 },
+        800,
+        600
+      );
+    });
+
+    await waitFor(() => {
+      expect(staleTranscriptSignal).toBeDefined();
+      expect(staleTranscriptSignal?.aborted).toBe(false);
+    });
+
+    await act(async () => {
+      const ok = await result.current.connect('http://127.0.0.1:8765', 'fresh-token');
+      expect(ok).toBe(true);
+    });
+
+    expect(staleTranscriptSignal?.aborted).toBe(true);
+    expect(result.current.activeSpatialDatasetId).toBeNull();
+    expect(result.current.spatialSummary).toBeNull();
+    expect(result.current.transcripts).toBeNull();
+    expect(result.current.pickState).toBeNull();
+    expect(window.sessionStorage.getItem(BRIDGE_SESSION_STORAGE_KEY)).toBe(
+      JSON.stringify({ baseUrl: 'http://127.0.0.1:8765', token: 'fresh-token' })
+    );
+  });
 });
 
 describe('BridgeModal', () => {
@@ -862,6 +1024,35 @@ describe('SpatialTab', () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId('toggle-transcripts')).toBeDisabled();
   });
+
+  it('exposes Boundary Opacity slider when boundaries exist without transcripts.parquet', () => {
+    const onUpdateSettings = vi.fn();
+    render(
+      <SpatialTab
+        summary={makeXeniumSummary({
+          hasTranscripts: false,
+          hasCellBoundaries: true,
+          hasNucleusBoundaries: true,
+          genes: [],
+        })}
+        settings={makeSettings({ showTranscripts: false, showCellBoundaries: true, selectedGeneIds: [] })}
+        transcripts={null}
+        cellBoundaries={null}
+        nucleusBoundaries={null}
+        spots={null}
+        onUpdateSettings={onUpdateSettings}
+        onToggleGene={vi.fn()}
+        onSelectTop5Genes={vi.fn()}
+        onClearGenes={vi.fn()}
+        onSetGeneColor={vi.fn()}
+      />
+    );
+
+    const slider = screen.getByLabelText(/Boundary Opacity/i);
+    expect(slider).toBeInTheDocument();
+    fireEvent.change(slider, { target: { value: '0.5' } });
+    expect(onUpdateSettings).toHaveBeenCalledWith({ boundaryOpacity: 0.5 });
+  });
 });
 
 describe('InspectPopover', () => {
@@ -955,6 +1146,46 @@ describe('InspectPopover', () => {
     expect(screen.getByTestId('inspect-popover')).toHaveTextContent(
       /No cell or spot within radius/i
     );
+  });
+
+  it('flips above anchor and caps height with scrollable Top Genes when clicking near bottom of 800px viewport', () => {
+    const tenGenes = Array.from({ length: 10 }, (_, idx) => ({
+      name: `GENE_${idx + 1}`,
+      count: 100 - idx * 5,
+    }));
+    render(
+      <InspectPopover
+        pick={{
+          screenX: 400,
+          screenY: 740,
+          result: {
+            kind: 'cell',
+            id: 'cell_99',
+            x: 1000,
+            y: 1800,
+            transcriptCount: 250,
+            cellAreaUm2: 95.4,
+            nucleusAreaUm2: 31.2,
+            topGenes: tenGenes,
+          },
+        }}
+        viewportWidth={1280}
+        viewportHeight={800}
+        onClose={vi.fn()}
+      />
+    );
+
+    const card = screen.getByTestId('inspect-popover');
+    const topPx = Number.parseFloat(card.style.top);
+    const maxHeightPx = Number.parseFloat(card.style.maxHeight);
+    expect(maxHeightPx).toBe(360);
+    // Flipped above click Y (740 - 12 - 360 = 368) so bottom stays well inside 800px
+    expect(topPx).toBeLessThan(740);
+    expect(topPx + maxHeightPx).toBeLessThanOrEqual(800 - 12);
+    expect(card).toHaveTextContent('GENE_1');
+    expect(card).toHaveTextContent('GENE_10');
+    const geneList = screen.getByText('GENE_10').closest('.overflow-y-auto');
+    expect(geneList).not.toBeNull();
   });
 });
 
@@ -1059,6 +1290,9 @@ describe('TopBar, DatasetDrawer, InspectorPanel, and ViewportCanvas spatial wiri
     );
 
     expect(screen.getByTestId('bridge-btn')).toHaveTextContent(/Bridge · 127\.0\.0\.1/);
+    expect(screen.getByTestId('privacy-pill')).toHaveTextContent(/Local Only/);
+    expect(screen.getByText('Xenium Breast Cancer')).toHaveClass('min-w-0', 'truncate');
+    expect(screen.getByText('Xenium Breast Cancer').parentElement).toHaveClass('overflow-hidden');
     fireEvent.click(screen.getByTestId('tool-inspect'));
     expect(onToolChange).toHaveBeenCalledWith('inspect');
     fireEvent.click(screen.getByTestId('bridge-btn'));
@@ -1223,6 +1457,51 @@ describe('TopBar, DatasetDrawer, InspectorPanel, and ViewportCanvas spatial wiri
     fireEvent.pointerUp(viewportCanvas, { button: 0, pointerId: 1, clientX: 250, clientY: 180 });
 
     expect(onInspectPoint).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not preventDefault on wheel events originating inside inspect-popover', () => {
+    const cache = new TileCache();
+    render(
+      <ViewportCanvas
+        source={minimalSource}
+        tileCache={cache}
+        channelConfigs={[]}
+        brightfieldConfig={{ brightness: 0, contrast: 1, gamma: 1, saturation: 1 }}
+        zIndex={0}
+        tool="inspect"
+        measurements={[]}
+        cursorSlidePos={null}
+        hasSpatialOverlays={true}
+        pickState={{
+          screenX: 120,
+          screenY: 120,
+          result: {
+            kind: 'cell',
+            id: 'cell_1',
+            x: 100,
+            y: 100,
+            transcriptCount: 10,
+            topGenes: [{ name: 'EPCAM', count: 10 }],
+          },
+        }}
+        onZChange={vi.fn()}
+        onAddMeasurement={vi.fn()}
+        onRemoveMeasurement={vi.fn()}
+        onCursorMove={vi.fn()}
+      />
+    );
+
+    const popover = screen.getByTestId('inspect-popover');
+    const innerWheel = new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true });
+    popover.dispatchEvent(innerWheel);
+    expect(innerWheel.defaultPrevented).toBe(false);
+
+    const canvas = screen.getByTestId('viewport-canvas');
+    const canvasWheel = new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true });
+    act(() => {
+      canvas.dispatchEvent(canvasWheel);
+    });
+    expect(canvasWheel.defaultPrevented).toBe(true);
   });
 
   it('calls clearData(), render(), dispose() on overlay teardown and gates getOverlayCanvas() on hasSpatialOverlays', () => {

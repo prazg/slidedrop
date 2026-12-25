@@ -698,6 +698,13 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       const el = containerRef.current;
       if (!el) return;
       const onWheel = (e: WheelEvent) => {
+        const targetEl =
+          e.target instanceof Element
+            ? e.target
+            : ((e.target as Node | null)?.parentElement ?? null);
+        if (targetEl?.closest('[data-testid="inspect-popover"]')) {
+          return;
+        }
         e.preventDefault();
         const rect = el.getBoundingClientRect();
         const sx = e.clientX - rect.left;

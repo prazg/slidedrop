@@ -427,33 +427,35 @@ export function SpatialTab({
                 className="w-full accent-cyan-400"
               />
             </label>
-
-            {(summary.hasCellBoundaries || summary.hasNucleusBoundaries) && (
-              <label className="block space-y-1">
-                <div className="flex justify-between text-[11px] text-slate-300">
-                  <span>Boundary Opacity</span>
-                  <span className="font-mono text-slate-400">
-                    {Math.round(settings.boundaryOpacity * 100)}%
-                  </span>
-                </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={1}
-                  step={0.05}
-                  value={settings.boundaryOpacity}
-                  disabled={disabledAll}
-                  onChange={(e) =>
-                    onUpdateSettings({
-                      boundaryOpacity: Number.parseFloat(e.target.value),
-                    })
-                  }
-                  className="w-full accent-cyan-400"
-                />
-              </label>
-            )}
           </div>
         </>
+      )}
+
+      {(summary.hasCellBoundaries || summary.hasNucleusBoundaries) && (
+        <div className="space-y-2.5 border-t border-[#1E2636] pt-2.5">
+          <label className="block space-y-1">
+            <div className="flex justify-between text-[11px] text-slate-300">
+              <span>Boundary Opacity</span>
+              <span className="font-mono text-slate-400">
+                {Math.round(settings.boundaryOpacity * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.05}
+              value={settings.boundaryOpacity}
+              disabled={disabledAll}
+              onChange={(e) =>
+                onUpdateSettings({
+                  boundaryOpacity: Number.parseFloat(e.target.value),
+                })
+              }
+              className="w-full accent-cyan-400"
+            />
+          </label>
+        </div>
       )}
     </div>
   );
