@@ -116,12 +116,6 @@ npm run test:real-slides -- --dry-run
 npm run test:real-slides
 ```
 
-### Deploying to GitHub Pages
-
-1. Push this repository to GitHub (default branch `main`).
-2. Navigate to **Settings → Pages → Build and deployment → Source** and choose **GitHub Actions**.
-3. The included workflow (`.github/workflows/deploy.yml`) runs both `build-and-test` (`npm ci`, `npm run typecheck`, `npm test`, `npm run build` with `VITE_BASE_PATH="/<repo>/"`, and asset/LGPL-2.1 verification) and `python-bridge-tests` (`uv sync --project bridge --extra dev` + `uv run --directory bridge pytest`) before deploying to GitHub Pages.
-
 ## Keyboard Shortcuts
 
 | Keys | Action |
