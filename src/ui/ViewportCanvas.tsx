@@ -295,7 +295,8 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         rotate90,
         resetRotation,
         getCanvas: () => canvasRef.current,
-        getOverlayCanvas: () => overlayCanvasRef.current,
+        getOverlayCanvas: () =>
+          hasSpatialOverlaysRef.current ? overlayCanvasRef.current : null,
         getCamera: () => cameraRef.current,
         commitDraftMeasurement,
         cancelDraftMeasurement,
@@ -433,9 +434,18 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
 
     // Manage WebGLSpatialOverlay lifecycle synchronized to the base tile renderer
     useEffect(() => {
-      if (!hasSpatialOverlays) {
-        overlayRef.current?.dispose();
+      const clearAndDisposeOverlay = () => {
+        const activeOverlay = overlayRef.current;
+        if (!activeOverlay) return;
+        // preserveDrawingBuffer is true, so explicitly clear the color buffer before disposing.
+        activeOverlay.clearData();
+        activeOverlay.render();
+        activeOverlay.dispose();
         overlayRef.current = null;
+      };
+
+      if (!hasSpatialOverlays) {
+        clearAndDisposeOverlay();
         return;
       }
 
@@ -479,8 +489,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       onViewportChangeRef.current?.(cameraRef.current, w, h);
 
       return () => {
-        overlayRef.current?.dispose();
-        overlayRef.current = null;
+        clearAndDisposeOverlay();
       };
       // Re-run only when overlay availability toggles; data/options sync below.
       // eslint-disable-next-line react-hooks/exhaustive-deps

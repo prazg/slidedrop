@@ -1,6 +1,50 @@
 import '@testing-library/jest-dom/vitest';
 import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { StrictMode, createRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const mockOverlaySpies = vi.hoisted(() => {
+  const calls: string[] = [];
+  return {
+    calls,
+    clearData: vi.fn(() => {
+      calls.push('clearData');
+    }),
+    render: vi.fn(() => {
+      calls.push('render');
+    }),
+    dispose: vi.fn(() => {
+      calls.push('dispose');
+    }),
+    resize: vi.fn(),
+    setCamera: vi.fn(),
+    setOptions: vi.fn(),
+    setTranscripts: vi.fn(),
+    setCellBoundaries: vi.fn(),
+    setNucleusBoundaries: vi.fn(),
+    setSpots: vi.fn(),
+  };
+});
+
+vi.mock('../../src/renderer/spatialOverlay', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/renderer/spatialOverlay')>();
+  class MockWebGLSpatialOverlay {
+    resize = mockOverlaySpies.resize;
+    setCamera = mockOverlaySpies.setCamera;
+    setOptions = mockOverlaySpies.setOptions;
+    setTranscripts = mockOverlaySpies.setTranscripts;
+    setCellBoundaries = mockOverlaySpies.setCellBoundaries;
+    setNucleusBoundaries = mockOverlaySpies.setNucleusBoundaries;
+    setSpots = mockOverlaySpies.setSpots;
+    clearData = mockOverlaySpies.clearData;
+    render = mockOverlaySpies.render;
+    dispose = mockOverlaySpies.dispose;
+  }
+  return {
+    ...actual,
+    WebGLSpatialOverlay: MockWebGLSpatialOverlay,
+  };
+});
 import type {
   BridgeDatasetInfo,
   BridgeHealth,
@@ -20,7 +64,7 @@ import { InspectPopover } from '../../src/ui/InspectPopover';
 import { InspectorPanel } from '../../src/ui/InspectorPanel';
 import { SpatialTab } from '../../src/ui/SpatialTab';
 import { TopBar } from '../../src/ui/TopBar';
-import { ViewportCanvas } from '../../src/ui/ViewportCanvas';
+import { ViewportCanvas, type ViewportCanvasHandle } from '../../src/ui/ViewportCanvas';
 
 function makeHealth(overrides: Partial<BridgeHealth> = {}): BridgeHealth {
   return {
@@ -286,6 +330,341 @@ describe('useBridgeStore token hygiene & lifecycle', () => {
     });
     expect(result.current.connected).toBe(false);
     expect(window.localStorage.length).toBe(0);
+  });
+
+  it('auto-connects cleanly from #bridge=1&token=strict-tok under React <StrictMode>', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/?mode=dev#bridge=1&token=strict-tok&url=http://127.0.0.1:8765'
+    );
+
+    const health = makeHealth();
+    const datasets = makeDatasets();
+    const abortAwareFetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const signal = init?.signal;
+      return new Promise<Response>((resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new DOMException('Aborted', 'AbortError'));
+          return;
+        }
+        const onAbort = () => reject(new DOMException('Aborted', 'AbortError'));
+        signal?.addEventListener('abort', onAbort, { once: true });
+        queueMicrotask(() => {
+          signal?.removeEventListener('abort', onAbort);
+          if (signal?.aborted) {
+            reject(new DOMException('Aborted', 'AbortError'));
+            return;
+          }
+          const url = String(input);
+          if (url.endsWith('/api/health')) resolve(jsonResponse(health));
+          else if (url.endsWith('/api/datasets')) resolve(jsonResponse(datasets));
+          else resolve(jsonResponse({ error: 'not found' }, 404));
+        });
+      });
+    });
+
+    const { result } = renderHook(
+      () => useBridgeStore({ fetchImpl: abortAwareFetch as typeof fetch }),
+      { wrapper: StrictMode }
+    );
+
+    await waitFor(() => {
+      expect(result.current.connected).toBe(true);
+    });
+    expect(result.current.connecting).toBe(false);
+    expect(window.location.hash).toBe('');
+    expect(window.sessionStorage.getItem(BRIDGE_SESSION_STORAGE_KEY)).toBe(
+      JSON.stringify({ baseUrl: 'http://127.0.0.1:8765', token: 'strict-tok' })
+    );
+    expect(window.localStorage.length).toBe(0);
+  });
+
+  it('disconnect() aborts in-flight spatial requests and clears session and spatial state', async () => {
+    const health = makeHealth();
+    const datasets = makeDatasets();
+    const summary = makeXeniumSummary();
+    let transcriptSignal: AbortSignal | undefined;
+    let resolveTranscripts!: (res: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse(health);
+      if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+      if (url.includes('/spatial/summary')) return jsonResponse(summary);
+      if (url.includes('/spatial/transcripts')) {
+        transcriptSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolveTranscripts = resolve;
+        });
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    const { result } = renderHook(() =>
+      useBridgeStore({
+        fetchImpl: fetchMock as typeof fetch,
+        debounceMs: 0,
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.connect('http://127.0.0.1:8765', 'tok-disc');
+      await result.current.attachSpatialForBridgeDataset('xenium-1');
+    });
+
+    act(() => {
+      result.current.updateViewport(
+        { centerX: 500, centerY: 500, zoom: 1, rotationRad: 0 },
+        800,
+        600
+      );
+    });
+
+    await waitFor(() => {
+      expect(transcriptSignal).toBeDefined();
+    });
+
+    act(() => {
+      result.current.disconnect();
+    });
+
+    expect(transcriptSignal?.aborted).toBe(true);
+    expect(result.current.connected).toBe(false);
+    expect(result.current.health).toBeNull();
+    expect(result.current.datasets).toEqual([]);
+    expect(result.current.spatialSummary).toBeNull();
+    expect(result.current.transcripts).toBeNull();
+    expect(result.current.pickState).toBeNull();
+    expect(window.sessionStorage.getItem(BRIDGE_SESSION_STORAGE_KEY)).toBeNull();
+
+    await act(async () => {
+      resolveTranscripts(
+        new Response(encodeTranscriptsPayload(2), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+      await Promise.resolve();
+    });
+    expect(result.current.transcripts).toBeNull();
+  });
+
+  it('rapid pan aborts prior viewport fetch and discards late-resolving response', async () => {
+    const health = makeHealth();
+    const datasets = makeDatasets();
+    const summary = makeXeniumSummary();
+    const signals: AbortSignal[] = [];
+    const resolvers: Array<(res: Response) => void> = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse(health);
+      if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+      if (url.includes('/spatial/summary')) return jsonResponse(summary);
+      if (url.includes('/spatial/transcripts')) {
+        if (init?.signal) signals.push(init.signal);
+        return new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        });
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    const { result } = renderHook(() =>
+      useBridgeStore({
+        fetchImpl: fetchMock as typeof fetch,
+        debounceMs: 0,
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.connect('http://127.0.0.1:8765', 'tok-pan');
+      await result.current.attachSpatialForBridgeDataset('xenium-1');
+    });
+
+    act(() => {
+      result.current.updateViewport(
+        { centerX: 500, centerY: 500, zoom: 1, rotationRad: 0 },
+        800,
+        600
+      );
+    });
+    await waitFor(() => expect(resolvers).toHaveLength(1));
+
+    act(() => {
+      result.current.updateViewport(
+        { centerX: 2500, centerY: 2500, zoom: 1, rotationRad: 0 },
+        800,
+        600
+      );
+    });
+    await waitFor(() => expect(resolvers).toHaveLength(2));
+
+    expect(signals[0].aborted).toBe(true);
+    expect(signals[1].aborted).toBe(false);
+
+    // Resolve second viewport first (count = 3), then stale first viewport (count = 1)
+    await act(async () => {
+      resolvers[1](
+        new Response(encodeTranscriptsPayload(3), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.transcripts?.returnedCount).toBe(3);
+
+    await act(async () => {
+      resolvers[0](
+        new Response(encodeTranscriptsPayload(1), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(result.current.transcripts?.returnedCount).toBe(3);
+  });
+
+  it('clears lastViewportRef when switching bridge:A -> bridge:B so Slide B does not query with Slide A bbox', async () => {
+    const health = makeHealth();
+    const datasets: BridgeDatasetInfo[] = [
+      {
+        id: 'xenium-a',
+        label: 'Xenium A',
+        formatLabel: 'Xenium',
+        kind: 'xenium-run',
+        readerAvailable: true,
+        hasSpatial: true,
+        spatialKind: 'xenium',
+      },
+      {
+        id: 'xenium-b',
+        label: 'Xenium B',
+        formatLabel: 'Xenium',
+        kind: 'xenium-run',
+        readerAvailable: true,
+        hasSpatial: true,
+        spatialKind: 'xenium',
+      },
+    ];
+    const summary = makeXeniumSummary();
+    const transcriptUrls: string[] = [];
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse(health);
+      if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+      if (url.includes('/spatial/summary')) return jsonResponse(summary);
+      if (url.includes('/spatial/transcripts')) {
+        transcriptUrls.push(url);
+        return new Response(encodeTranscriptsPayload(2), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    const { result } = renderHook(() =>
+      useBridgeStore({
+        fetchImpl: fetchMock as typeof fetch,
+        debounceMs: 0,
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.connect('http://127.0.0.1:8765', 'tok-ab');
+      await result.current.attachSpatialForBridgeDataset('xenium-a');
+    });
+
+    act(() => {
+      result.current.updateViewport(
+        { centerX: 5000, centerY: 5000, zoom: 1, rotationRad: 0 },
+        800,
+        600
+      );
+    });
+    await waitFor(() => expect(transcriptUrls).toHaveLength(1));
+    expect(transcriptUrls[0]).toContain('/xenium-a/');
+
+    // Switch to Slide B without sending a new updateViewport — must NOT query Slide B with Slide A bbox
+    await act(async () => {
+      await result.current.attachSpatialForBridgeDataset('xenium-b');
+      await Promise.resolve();
+    });
+    expect(transcriptUrls).toHaveLength(1);
+    expect(transcriptUrls.some((u) => u.includes('/xenium-b/'))).toBe(false);
+  });
+
+  it('aborts in-flight pickAt and clears pickState when binResolution changes', async () => {
+    const health = makeHealth();
+    const datasets: BridgeDatasetInfo[] = [
+      {
+        id: 'vhd-1',
+        label: 'Visium HD',
+        formatLabel: 'Visium HD',
+        kind: 'visium-run',
+        readerAvailable: true,
+        hasSpatial: true,
+        spatialKind: 'visium-hd',
+      },
+    ];
+    let pickSignal: AbortSignal | undefined;
+    let resolvePick!: (res: Response) => void;
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/health')) return jsonResponse(health);
+      if (url.endsWith('/api/datasets')) return jsonResponse(datasets);
+      if (url.includes('/spatial/summary')) return jsonResponse(makeVisiumHdSummary());
+      if (url.includes('/spatial/pick')) {
+        pickSignal = init?.signal ?? undefined;
+        return new Promise<Response>((resolve) => {
+          resolvePick = resolve;
+        });
+      }
+      return jsonResponse({ error: 'not found' }, 404);
+    });
+
+    const { result } = renderHook(() =>
+      useBridgeStore({
+        fetchImpl: fetchMock as typeof fetch,
+        debounceMs: 0,
+        autoConnect: false,
+      })
+    );
+
+    await act(async () => {
+      await result.current.connect('http://127.0.0.1:8765', 'tok-pick');
+      await result.current.attachSpatialForBridgeDataset('vhd-1');
+    });
+
+    let pickPromise!: Promise<SpatialPickResult | null>;
+    act(() => {
+      pickPromise = result.current.pickAt(100, 100, 200, 200, 1);
+    });
+    await waitFor(() => expect(pickSignal).toBeDefined());
+    expect(pickSignal?.aborted).toBe(false);
+
+    act(() => {
+      result.current.updateSpatialSettings({ binResolution: 'square_008um' });
+    });
+    expect(pickSignal?.aborted).toBe(true);
+    expect(result.current.pickState).toBeNull();
+
+    await act(async () => {
+      resolvePick(jsonResponse({ kind: 'spot', id: 'late', x: 100, y: 100, inTissue: true }));
+      await pickPromise;
+    });
+    expect(result.current.pickState).toBeNull();
   });
 });
 
@@ -844,5 +1223,47 @@ describe('TopBar, DatasetDrawer, InspectorPanel, and ViewportCanvas spatial wiri
     fireEvent.pointerUp(viewportCanvas, { button: 0, pointerId: 1, clientX: 250, clientY: 180 });
 
     expect(onInspectPoint).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls clearData(), render(), dispose() on overlay teardown and gates getOverlayCanvas() on hasSpatialOverlays', () => {
+    mockOverlaySpies.calls.length = 0;
+    mockOverlaySpies.clearData.mockClear();
+    mockOverlaySpies.render.mockClear();
+    mockOverlaySpies.dispose.mockClear();
+
+    const cache = new TileCache();
+    const ref = createRef<ViewportCanvasHandle>();
+    const baseProps = {
+      source: minimalSource,
+      tileCache: cache,
+      channelConfigs: [],
+      brightfieldConfig: { brightness: 0, contrast: 1, gamma: 1, saturation: 1 },
+      zIndex: 0,
+      tool: 'pan' as const,
+      measurements: [],
+      cursorSlidePos: null,
+      onZChange: vi.fn(),
+      onAddMeasurement: vi.fn(),
+      onRemoveMeasurement: vi.fn(),
+      onCursorMove: vi.fn(),
+    };
+
+    const { rerender, unmount } = render(
+      <ViewportCanvas ref={ref} {...baseProps} hasSpatialOverlays={true} />
+    );
+
+    const overlayCanvas = screen.getByTestId('spatial-overlay-canvas');
+    expect(ref.current?.getOverlayCanvas()).toBe(overlayCanvas);
+
+    mockOverlaySpies.calls.length = 0;
+    rerender(<ViewportCanvas ref={ref} {...baseProps} hasSpatialOverlays={false} />);
+
+    expect(ref.current?.getOverlayCanvas()).toBeNull();
+    expect(mockOverlaySpies.clearData).toHaveBeenCalledTimes(1);
+    expect(mockOverlaySpies.render).toHaveBeenCalledTimes(1);
+    expect(mockOverlaySpies.dispose).toHaveBeenCalledTimes(1);
+    expect(mockOverlaySpies.calls.slice(0, 3)).toEqual(['clearData', 'render', 'dispose']);
+
+    unmount();
   });
 });

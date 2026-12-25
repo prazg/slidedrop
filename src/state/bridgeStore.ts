@@ -247,7 +247,12 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
   const viewportAbortRef = useRef<AbortController | null>(null);
   const pickAbortRef = useRef<AbortController | null>(null);
   const debounceTimerRef = useRef<number | null>(null);
-  const didAutoConnectRef = useRef(false);
+  const autoConnectParsedRef = useRef(false);
+  const pendingAutoConnectRef = useRef<{
+    baseUrl: string;
+    token: string;
+    silent: boolean;
+  } | null>(null);
   const mountedRef = useRef(true);
 
   clientRef.current = client;
@@ -279,6 +284,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       spatialGenRef.current += 1;
       activeSpatialDatasetIdRef.current = nextDatasetId;
       spatialSummaryRef.current = null;
+      lastViewportRef.current = null;
       const defaultSettings = createDefaultSpatialSettings();
       spatialSettingsRef.current = defaultSettings;
 
@@ -483,9 +489,13 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         ]);
 
         if (!mountedRef.current || seq !== connectSeqRef.current || controller.signal.aborted) {
+          if (mountedRef.current && seq === connectSeqRef.current) {
+            setConnecting(false);
+          }
           return false;
         }
 
+        pendingAutoConnectRef.current = null;
         writeStoredSession({ baseUrl: validatedUrl, token: trimmedToken });
         clientRef.current = nextClient;
         datasetsRef.current = nextDatasets;
@@ -497,9 +507,16 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         setError(null);
         return true;
       } catch (err) {
-        if (!mountedRef.current || seq !== connectSeqRef.current || isAbortError(err, controller.signal)) {
+        if (isAbortError(err, controller.signal)) {
+          if (mountedRef.current && seq === connectSeqRef.current) {
+            setConnecting(false);
+          }
           return false;
         }
+        if (!mountedRef.current || seq !== connectSeqRef.current) {
+          return false;
+        }
+        pendingAutoConnectRef.current = null;
         clearStoredSession();
         clientRef.current = null;
         datasetsRef.current = [];
@@ -518,12 +535,15 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
   );
 
   const connect = useCallback(
-    async (rawUrl: string, token: string): Promise<boolean> =>
-      connectInternal(rawUrl, token, false),
+    async (rawUrl: string, token: string): Promise<boolean> => {
+      pendingAutoConnectRef.current = null;
+      return connectInternal(rawUrl, token, false);
+    },
     [connectInternal]
   );
 
   const disconnect = useCallback(() => {
+    pendingAutoConnectRef.current = null;
     connectSeqRef.current += 1;
     connectAbortRef.current?.abort();
     connectAbortRef.current = null;
@@ -636,6 +656,12 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
     [clearDebounceTimer, debounceMs, fetchSpatialForViewport]
   );
 
+  const clearPick = useCallback(() => {
+    pickAbortRef.current?.abort();
+    pickAbortRef.current = null;
+    setPickState(null);
+  }, []);
+
   const updateSpatialSettings = useCallback(
     (patch: Partial<SpatialLayerSettings>) => {
       const prev = spatialSettingsRef.current;
@@ -647,7 +673,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
       setSpatialSettings(next);
 
       if (patch.binResolution !== undefined && patch.binResolution !== prev.binResolution) {
-        setPickState(null);
+        clearPick();
       }
 
       const needsRefetch = FETCH_AFFECTING_KEYS.some((key) => patch[key] !== undefined);
@@ -656,7 +682,7 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
         fetchSpatialForViewport(lastViewportRef.current);
       }
     },
-    [clearDebounceTimer, fetchSpatialForViewport]
+    [clearDebounceTimer, clearPick, fetchSpatialForViewport]
   );
 
   const toggleGene = useCallback(
@@ -765,67 +791,77 @@ export function useBridgeStore(options: UseBridgeStoreOptions = {}) {
     []
   );
 
-  const clearPick = useCallback(() => {
-    pickAbortRef.current?.abort();
-    pickAbortRef.current = null;
-    setPickState(null);
-  }, []);
-
   const clearError = useCallback(() => {
     setError(null);
   }, []);
 
-  // Auto-connect from URL hash fragment (scrubbing immediately) or sessionStorage
+  // Auto-connect from URL hash fragment (scrubbing immediately) or sessionStorage.
+  // Cache the parsed intent so React 18 <StrictMode> remount can cleanly retry after
+  // Mount 1's simulated unmount aborts the first attempt.
   useEffect(() => {
     mountedRef.current = true;
-    if (!autoConnect || didAutoConnectRef.current) {
+    if (!autoConnect) {
       return () => {
         mountedRef.current = false;
       };
     }
-    didAutoConnectRef.current = true;
 
-    const rawHash = window.location.hash;
-    if (rawHash && rawHash.includes('bridge=')) {
-      let parsed: { baseUrl?: string; token: string } | null = null;
-      let parseError: string | null = null;
-      try {
-        parsed = parseBridgeHashFragment(rawHash);
-      } catch (err) {
-        parseError = toErrorMessage(err);
-      }
+    if (!autoConnectParsedRef.current) {
+      autoConnectParsedRef.current = true;
 
-      if (parsed || parseError) {
-        // Scrub hash fragment immediately so the session token never remains in history or Referer.
-        window.history.replaceState(
-          null,
-          '',
-          `${window.location.pathname}${window.location.search}`
-        );
-      }
-
-      if (parseError) {
-        setError(parseError);
-      } else if (parsed) {
-        let targetUrl: string;
+      const rawHash = window.location.hash;
+      if (rawHash && rawHash.includes('bridge=')) {
+        let parsed: { baseUrl?: string; token: string } | null = null;
+        let parseError: string | null = null;
         try {
-          targetUrl = parsed.baseUrl ?? validateLoopbackUrl(window.location.origin);
+          parsed = parseBridgeHashFragment(rawHash);
         } catch (err) {
-          setError(toErrorMessage(err));
-          return () => {
-            mountedRef.current = false;
+          parseError = toErrorMessage(err);
+        }
+
+        if (parsed || parseError) {
+          // Scrub hash fragment immediately so the session token never remains in history or Referer.
+          window.history.replaceState(
+            null,
+            '',
+            `${window.location.pathname}${window.location.search}`
+          );
+        }
+
+        if (parseError) {
+          setError(parseError);
+        } else if (parsed) {
+          let targetUrl: string;
+          try {
+            targetUrl = parsed.baseUrl ?? validateLoopbackUrl(window.location.origin);
+            pendingAutoConnectRef.current = {
+              baseUrl: targetUrl,
+              token: parsed.token,
+              silent: false,
+            };
+          } catch (err) {
+            setError(toErrorMessage(err));
+          }
+        }
+      } else {
+        const stored = readStoredSession();
+        if (stored) {
+          pendingAutoConnectRef.current = {
+            baseUrl: stored.baseUrl,
+            token: stored.token,
+            silent: true,
           };
         }
-        void connectInternal(targetUrl, parsed.token, false);
-        return () => {
-          mountedRef.current = false;
-        };
       }
     }
 
-    const stored = readStoredSession();
-    if (stored) {
-      void connectInternal(stored.baseUrl, stored.token, true);
+    const intent = pendingAutoConnectRef.current;
+    if (
+      intent &&
+      !clientRef.current &&
+      (!connectAbortRef.current || connectAbortRef.current.signal.aborted)
+    ) {
+      void connectInternal(intent.baseUrl, intent.token, intent.silent);
     }
 
     return () => {

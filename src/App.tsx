@@ -145,6 +145,12 @@ export function App() {
     }
   }, [bridge, store]);
 
+  const cancelBridgeOpening = useCallback(() => {
+    bridgeOpenSeqRef.current += 1;
+    setBridgeOpeningLabel(null);
+    void bridge.attachSpatialForBridgeDataset(null);
+  }, [bridge]);
+
   const handleOpenFiles = useCallback(() => {
     fileInputRef.current?.click();
   }, []);
@@ -154,6 +160,7 @@ export function App() {
     if (typeof picker === 'function') {
       try {
         const handle = await picker();
+        cancelBridgeOpening();
         const dir = createVirtualDirectoryFromHandle(handle);
         await store.ingestFilesAndDirs([], [dir], true);
         return;
@@ -165,18 +172,19 @@ export function App() {
       }
     }
     folderInputRef.current?.click();
-  }, [store]);
+  }, [cancelBridgeOpening, store]);
 
   const handleFileInputChange = useCallback(
     async (e: React.ChangeEvent<HTMLInputElement>) => {
       const files = e.target.files;
       if (files && files.length > 0) {
+        cancelBridgeOpening();
         const vfsFiles = ingestFileList(files);
         await store.ingestFilesAndDirs(vfsFiles, [], true);
       }
       e.target.value = '';
     },
-    [store]
+    [cancelBridgeOpening, store]
   );
 
   const handleSnapshot = useCallback(async () => {
@@ -259,6 +267,7 @@ export function App() {
       e.preventDefault();
       dragDepthRef.current = 0;
       setIsDraggingOver(false);
+      cancelBridgeOpening();
 
       void (async () => {
         try {
@@ -281,7 +290,7 @@ export function App() {
       window.removeEventListener('dragleave', onDragLeave);
       window.removeEventListener('drop', onDrop);
     };
-  }, [store.ingestFilesAndDirs, store.setErrorMessage]);
+  }, [cancelBridgeOpening, store.ingestFilesAndDirs, store.setErrorMessage]);
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -401,8 +410,7 @@ export function App() {
         bridgeConnected={bridge.connected}
         hasSpatialOverlays={hasSpatialOverlays}
         onGoHome={() => {
-          bridgeOpenSeqRef.current += 1;
-          void bridge.attachSpatialForBridgeDataset(null);
+          cancelBridgeOpening();
           void store.returnToLanding();
         }}
         onOpenFiles={handleOpenFiles}
@@ -484,15 +492,13 @@ export function App() {
             open={drawerOpen}
             onToggleOpen={() => setDrawerOpen((v) => !v)}
             onSelectDataset={(id) => {
-              bridgeOpenSeqRef.current += 1;
-              void bridge.attachSpatialForBridgeDataset(null);
+              cancelBridgeOpening();
               void store.selectDataset(id);
             }}
             onSelectBridgeDataset={(id) => void handleSelectBridgeDataset(id)}
             onOpenBridgeModal={() => setBridgeModalOpen(true)}
             onOpenDemo={(variant) => {
-              bridgeOpenSeqRef.current += 1;
-              void bridge.attachSpatialForBridgeDataset(null);
+              cancelBridgeOpening();
               void store.openDemo(variant);
             }}
             onOpenFolder={() => void handleOpenFolder()}
@@ -564,8 +570,7 @@ export function App() {
           onOpenFiles={handleOpenFiles}
           onOpenFolder={() => void handleOpenFolder()}
           onOpenDemo={(variant) => {
-            bridgeOpenSeqRef.current += 1;
-            void bridge.attachSpatialForBridgeDataset(null);
+            cancelBridgeOpening();
             void store.openDemo(variant);
           }}
           onOpenBridgeModal={() => setBridgeModalOpen(true)}
