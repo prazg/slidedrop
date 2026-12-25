@@ -2,15 +2,20 @@ import {
   FileUp,
   FolderOpen,
   Microscope,
+  Plug,
   ShieldCheck,
   Sparkles,
 } from 'lucide-react';
 import type { SyntheticDemoVariant } from '../adapters/synthetic/SyntheticDemoSlideSource';
+import type { BridgeDatasetInfo } from '../core/types';
 
 export interface DropLandingProps {
   onOpenFiles: () => void;
   onOpenFolder: () => void;
   onOpenDemo: (variant: SyntheticDemoVariant) => void;
+  onOpenBridgeModal?: () => void;
+  bridgeDatasets?: BridgeDatasetInfo[];
+  onSelectBridgeDataset?: (datasetId: string) => void;
   isDraggingOver: boolean;
 }
 
@@ -29,6 +34,9 @@ export function DropLanding({
   onOpenFiles,
   onOpenFolder,
   onOpenDemo,
+  onOpenBridgeModal,
+  bridgeDatasets = [],
+  onSelectBridgeDataset,
   isDraggingOver,
 }: DropLandingProps) {
   return (
@@ -111,7 +119,78 @@ export function DropLanding({
               </span>
             ))}
           </div>
+
+          {onOpenBridgeModal && (
+            <div className="mt-5">
+              <button
+                type="button"
+                onClick={onOpenBridgeModal}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[#2B374D] bg-[#0B0E14]/60 px-3 py-1.5 text-[11px] font-medium text-slate-300 transition hover:border-emerald-500/45 hover:text-emerald-200"
+              >
+                <Plug className="h-3.5 w-3.5 text-emerald-400" />
+                Connect Local Bridge (.czi / .isyntax / .vsi / Xenium Parquet)
+              </button>
+            </div>
+          )}
         </div>
+
+        {/* Connected Local Bridge datasets quick launch */}
+        {bridgeDatasets.length > 0 && (
+          <div className="mt-5 rounded-xl border border-emerald-500/30 bg-[#121722]/90 p-3.5">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                Local Bridge (127.0.0.1) · {bridgeDatasets.length} dataset
+                {bridgeDatasets.length === 1 ? '' : 's'}
+              </span>
+              {onOpenBridgeModal && (
+                <button
+                  type="button"
+                  onClick={onOpenBridgeModal}
+                  className="text-[10px] text-slate-400 transition hover:text-cyan-300"
+                >
+                  Manage
+                </button>
+              )}
+            </div>
+            <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+              {bridgeDatasets.map((ds) => (
+                <button
+                  key={ds.id}
+                  type="button"
+                  disabled={!ds.readerAvailable}
+                  onClick={() => onSelectBridgeDataset?.(ds.id)}
+                  className={`flex items-start gap-2 rounded-lg border px-2.5 py-2 text-left transition ${
+                    ds.readerAvailable
+                      ? 'border-[#1E2636] bg-[#0B0E14]/70 text-slate-200 hover:border-emerald-500/45 hover:bg-[#161D2B]'
+                      : 'cursor-not-allowed border-[#1E2636] bg-[#0B0E14]/35 text-slate-500 opacity-75'
+                  }`}
+                >
+                  <Plug className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-xs font-medium" title={ds.label}>
+                      {ds.label}
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                      <span className="rounded bg-[#1E2636] px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-400">
+                        {ds.formatLabel}
+                      </span>
+                      {ds.hasSpatial && (
+                        <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-cyan-300">
+                          {ds.spatialKind || 'Spatial'}
+                        </span>
+                      )}
+                    </div>
+                    {!ds.readerAvailable && ds.installHint && (
+                      <div className="mt-1 font-mono text-[9px] text-amber-300/80">
+                        {ds.installHint}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
 
         {/* Instant synthetic demos */}
         <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-2">

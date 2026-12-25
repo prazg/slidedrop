@@ -1,12 +1,15 @@
 import { AlertCircle, AlertTriangle, Loader2, X } from 'lucide-react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { LocalBridgeSlideSource } from './adapters/bridge/LocalBridgeSlideSource';
 import {
   createVirtualDirectoryFromHandle,
   ingestDataTransfer,
   ingestFileList,
 } from './core/vfs';
 import { exportViewportSnapshot } from './renderer/snapshot';
+import { useBridgeStore } from './state/bridgeStore';
 import { useViewerStore } from './state/viewerStore';
+import { BridgeModal } from './ui/BridgeModal';
 import { DatasetDrawer } from './ui/DatasetDrawer';
 import { DropLanding } from './ui/DropLanding';
 import { InspectorPanel } from './ui/InspectorPanel';
@@ -29,17 +32,118 @@ function isEditableTarget(target: EventTarget | null): boolean {
 
 export function App() {
   const store = useViewerStore();
+  const bridge = useBridgeStore();
   const viewportRef = useRef<ViewportCanvasHandle>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
+  const bridgeOpenSeqRef = useRef(0);
 
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(true);
   const [minimapVisible, setMinimapVisible] = useState(true);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [bridgeModalOpen, setBridgeModalOpen] = useState(false);
+  const [bridgeOpeningLabel, setBridgeOpeningLabel] = useState<string | null>(null);
   const [snapshotNotice, setSnapshotNotice] = useState<string | null>(null);
+
+  const hasSpatialOverlays = Boolean(bridge.spatialSummary?.available);
+
+  const spatialData = useMemo(
+    () => ({
+      transcripts: bridge.transcripts,
+      cellBoundaries: bridge.cellBoundaries,
+      nucleusBoundaries: bridge.nucleusBoundaries,
+      spots: bridge.spots,
+    }),
+    [bridge.transcripts, bridge.cellBoundaries, bridge.nucleusBoundaries, bridge.spots]
+  );
+
+  // Immediately clear/abort spatial state whenever leaving a bridge slide.
+  useEffect(() => {
+    const isBridgeActive =
+      typeof store.activeDatasetId === 'string' &&
+      store.activeDatasetId.startsWith('bridge:');
+    if (!isBridgeActive) {
+      if (bridge.activeSpatialDatasetId !== null) {
+        void bridge.attachSpatialForBridgeDataset(null);
+      }
+      if (store.tool === 'inspect') {
+        store.setTool('pan');
+      }
+    }
+  }, [
+    store.activeDatasetId,
+    store.tool,
+    store.setTool,
+    bridge.activeSpatialDatasetId,
+    bridge.attachSpatialForBridgeDataset,
+  ]);
+
+  useEffect(() => {
+    if (bridge.spatialSummary === null && store.activeTab === 'spatial') {
+      store.setActiveTab('channels');
+    }
+    if (!hasSpatialOverlays && store.tool === 'inspect') {
+      store.setTool('pan');
+    }
+  }, [
+    bridge.spatialSummary,
+    hasSpatialOverlays,
+    store.activeTab,
+    store.setActiveTab,
+    store.tool,
+    store.setTool,
+  ]);
+
+  const handleSelectBridgeDataset = useCallback(
+    async (datasetId: string) => {
+      const activeClient = bridge.client;
+      if (!activeClient) return;
+      const seq = ++bridgeOpenSeqRef.current;
+      const info = bridge.datasets.find((d) => d.id === datasetId);
+      void bridge.attachSpatialForBridgeDataset(null);
+      setBridgeOpeningLabel(info?.label ?? datasetId);
+      store.clearError();
+
+      try {
+        const nextSource = await LocalBridgeSlideSource.open(activeClient, datasetId);
+        if (seq !== bridgeOpenSeqRef.current) {
+          await nextSource.close().catch(() => {});
+          return;
+        }
+        await store.openExternalSource(nextSource, `bridge:${datasetId}`);
+        if (seq !== bridgeOpenSeqRef.current) return;
+        await bridge.attachSpatialForBridgeDataset(datasetId);
+        if (seq === bridgeOpenSeqRef.current && info?.hasSpatial) {
+          store.setActiveTab('spatial');
+        }
+        setBridgeModalOpen(false);
+      } catch (err) {
+        if (seq !== bridgeOpenSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : String(err);
+        store.setErrorMessage(msg, `Unable to open ${info?.label ?? datasetId}`);
+      } finally {
+        if (seq === bridgeOpenSeqRef.current) {
+          setBridgeOpeningLabel(null);
+        }
+      }
+    },
+    [bridge, store]
+  );
+
+  const handleDisconnectBridge = useCallback(() => {
+    bridgeOpenSeqRef.current += 1;
+    setBridgeOpeningLabel(null);
+    const activeIsBridge =
+      typeof store.activeDatasetId === 'string' &&
+      store.activeDatasetId.startsWith('bridge:');
+    bridge.disconnect();
+    if (activeIsBridge) {
+      void store.returnToLanding();
+    }
+  }, [bridge, store]);
 
   const handleOpenFiles = useCallback(() => {
     fileInputRef.current?.click();
@@ -94,11 +198,13 @@ export function App() {
         : undefined;
 
     try {
+      const overlayCanvas = viewportRef.current?.getOverlayCanvas() ?? null;
       const blob = await exportViewportSnapshot(canvas, {
         mppX: active.metadata.mppX,
         zoom: cam?.zoom ?? 1,
         includeScaleBar: true,
         activeChannels,
+        overlayCanvas,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -194,8 +300,16 @@ export function App() {
       }
 
       if (e.key === 'Escape') {
+        if (bridgeModalOpen) {
+          setBridgeModalOpen(false);
+          return;
+        }
         if (shortcutsOpen) {
           setShortcutsOpen(false);
+          return;
+        }
+        if (bridge.pickState) {
+          bridge.clearPick();
           return;
         }
         viewportRef.current?.cancelDraftMeasurement();
@@ -231,6 +345,8 @@ export function App() {
         store.setTool('distance');
       } else if (lower === 'a') {
         store.setTool('area');
+      } else if (lower === 'p' && hasSpatialOverlays) {
+        store.setTool('inspect');
       } else if (e.key === '0' || lower === 'f') {
         viewportRef.current?.fitToSlide();
       } else if (e.key === '1') {
@@ -250,7 +366,7 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shortcutsOpen, store]);
+  }, [bridgeModalOpen, bridge.pickState, bridge.clearPick, hasSpatialOverlays, shortcutsOpen, store]);
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-[#0B0E14] text-slate-100">
@@ -282,9 +398,16 @@ export function App() {
         coiStatus={store.coiStatus}
         tool={store.tool}
         measurementCount={store.measurements.length}
-        onGoHome={() => void store.returnToLanding()}
+        bridgeConnected={bridge.connected}
+        hasSpatialOverlays={hasSpatialOverlays}
+        onGoHome={() => {
+          bridgeOpenSeqRef.current += 1;
+          void bridge.attachSpatialForBridgeDataset(null);
+          void store.returnToLanding();
+        }}
         onOpenFiles={handleOpenFiles}
         onOpenFolder={() => void handleOpenFolder()}
+        onOpenBridgeModal={() => setBridgeModalOpen(true)}
         onToolChange={store.setTool}
         onFit={() => viewportRef.current?.fitToSlide()}
         onZoomOneToOne={() => viewportRef.current?.zoomOneToOne()}
@@ -356,10 +479,22 @@ export function App() {
             datasets={store.datasets}
             unsupported={store.unsupported}
             activeDatasetId={store.activeDatasetId}
+            bridgeDatasets={bridge.datasets}
+            bridgeConnected={bridge.connected}
             open={drawerOpen}
             onToggleOpen={() => setDrawerOpen((v) => !v)}
-            onSelectDataset={(id) => void store.selectDataset(id)}
-            onOpenDemo={(variant) => void store.openDemo(variant)}
+            onSelectDataset={(id) => {
+              bridgeOpenSeqRef.current += 1;
+              void bridge.attachSpatialForBridgeDataset(null);
+              void store.selectDataset(id);
+            }}
+            onSelectBridgeDataset={(id) => void handleSelectBridgeDataset(id)}
+            onOpenBridgeModal={() => setBridgeModalOpen(true)}
+            onOpenDemo={(variant) => {
+              bridgeOpenSeqRef.current += 1;
+              void bridge.attachSpatialForBridgeDataset(null);
+              void store.openDemo(variant);
+            }}
             onOpenFolder={() => void handleOpenFolder()}
           />
 
@@ -374,10 +509,19 @@ export function App() {
             measurements={store.measurements}
             cursorSlidePos={store.cursorSlidePos}
             minimapVisible={minimapVisible}
+            hasSpatialOverlays={hasSpatialOverlays}
+            spatialData={spatialData}
+            spatialSettings={bridge.spatialSettings}
+            pickState={bridge.pickState}
             onZChange={store.setZIndex}
             onAddMeasurement={store.addMeasurement}
             onRemoveMeasurement={store.removeMeasurement}
             onCursorMove={store.setCursorSlidePos}
+            onViewportChange={bridge.updateViewport}
+            onInspectPoint={(sx, sy, px, py, zoom) =>
+              void bridge.pickAt(sx, sy, px, py, zoom)
+            }
+            onDismissPick={bridge.clearPick}
           />
 
           <InspectorPanel
@@ -386,6 +530,14 @@ export function App() {
             brightfieldConfig={store.brightfieldConfig}
             activeTab={store.activeTab}
             zIndex={store.zIndex}
+            spatialSummary={bridge.spatialSummary}
+            spatialSettings={bridge.spatialSettings}
+            spatialTranscripts={bridge.transcripts}
+            spatialCellBoundaries={bridge.cellBoundaries}
+            spatialNucleusBoundaries={bridge.nucleusBoundaries}
+            spatialSpots={bridge.spots}
+            spatialLoading={bridge.spatialLoading}
+            spatialError={bridge.spatialError}
             getChannelHistogram={store.getChannelHistogram}
             isChannelHistogramLoading={store.isChannelHistogramLoading}
             onTabChange={store.setActiveTab}
@@ -398,6 +550,11 @@ export function App() {
             onAutoContrastVisible={store.autoContrastVisibleChannels}
             onUpdateBrightfield={store.setBrightfieldConfig}
             onResetBrightfield={store.resetBrightfield}
+            onUpdateSpatialSettings={bridge.updateSpatialSettings}
+            onToggleSpatialGene={bridge.toggleGene}
+            onSelectTop5SpatialGenes={bridge.selectTop5Genes}
+            onClearSpatialGenes={bridge.clearGenes}
+            onSetSpatialGeneColor={bridge.setGeneColor}
             open={inspectorOpen}
             onToggleOpen={() => setInspectorOpen((v) => !v)}
           />
@@ -406,7 +563,14 @@ export function App() {
         <DropLanding
           onOpenFiles={handleOpenFiles}
           onOpenFolder={() => void handleOpenFolder()}
-          onOpenDemo={(variant) => void store.openDemo(variant)}
+          onOpenDemo={(variant) => {
+            bridgeOpenSeqRef.current += 1;
+            void bridge.attachSpatialForBridgeDataset(null);
+            void store.openDemo(variant);
+          }}
+          onOpenBridgeModal={() => setBridgeModalOpen(true)}
+          bridgeDatasets={bridge.datasets}
+          onSelectBridgeDataset={(id) => void handleSelectBridgeDataset(id)}
           isDraggingOver={isDraggingOver}
         />
       )}
@@ -424,12 +588,14 @@ export function App() {
       )}
 
       {/* Loading overlay */}
-      {store.isLoading && (
+      {(store.isLoading || bridgeOpeningLabel !== null) && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B0E14]/65 backdrop-blur-[2px]">
           <div className="flex items-center gap-3 rounded-xl border border-[#2B374D] bg-[#121722] px-5 py-3.5 shadow-2xl">
             <Loader2 className="h-4 w-4 animate-spin text-cyan-400" />
             <span className="text-xs font-medium text-slate-200">
-              {store.loadingLabel || 'Loading local slide…'}
+              {bridgeOpeningLabel
+                ? `Opening ${bridgeOpeningLabel}…`
+                : store.loadingLabel || 'Loading local slide…'}
             </span>
           </div>
         </div>
@@ -441,6 +607,18 @@ export function App() {
           {snapshotNotice}
         </div>
       )}
+
+      <BridgeModal
+        open={bridgeModalOpen}
+        onClose={() => setBridgeModalOpen(false)}
+        connected={bridge.connected}
+        connecting={bridge.connecting}
+        baseUrl={bridge.baseUrl}
+        health={bridge.health}
+        error={bridge.error}
+        onConnect={bridge.connect}
+        onDisconnect={handleDisconnectBridge}
+      />
 
       <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
     </div>

@@ -13,6 +13,7 @@ const SHORTCUTS: Array<{ keys: string[]; description: string }> = [
   { keys: ['V'], description: 'Pan tool' },
   { keys: ['D'], description: 'Distance ruler tool (click vertices, double-click/Enter to finish)' },
   { keys: ['A'], description: 'Area polygon tool (click vertices, double-click/Enter to close)' },
+  { keys: ['P'], description: 'Spatial cell/spot inspect tool (when spatial overlays available)' },
   { keys: ['+', '-'], description: 'Zoom in / zoom out' },
   { keys: ['0', 'F'], description: 'Fit slide to viewport' },
   { keys: ['1'], description: 'Zoom to 1:1 native resolution' },

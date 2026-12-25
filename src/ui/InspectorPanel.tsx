@@ -1,4 +1,5 @@
 import {
+  Crosshair,
   Info,
   PanelRightClose,
   PanelRightOpen,
@@ -12,16 +13,22 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   MAX_INITIAL_ACTIVE_CHANNELS,
   type ChannelHistogram,
+  type DecodedBoundaries,
+  type DecodedSpots,
+  type DecodedTranscripts,
   type SlideSource,
+  type SpatialSummary,
 } from '../core/types';
 import type {
   BrightfieldRenderConfig,
   ChannelRenderConfig,
 } from '../renderer/tileRenderer';
+import type { SpatialLayerSettings } from '../state/bridgeStore';
 import type { InspectorTab } from '../state/viewerStore';
 import { BrightfieldControls } from './BrightfieldControls';
 import { ChannelRow } from './ChannelRow';
 import { MetadataTab } from './MetadataTab';
+import { SpatialTab } from './SpatialTab';
 
 export interface InspectorPanelProps {
   source: SlideSource;
@@ -29,6 +36,14 @@ export interface InspectorPanelProps {
   brightfieldConfig: BrightfieldRenderConfig;
   activeTab: InspectorTab;
   zIndex: number;
+  spatialSummary?: SpatialSummary | null;
+  spatialSettings?: SpatialLayerSettings;
+  spatialTranscripts?: DecodedTranscripts | null;
+  spatialCellBoundaries?: DecodedBoundaries | null;
+  spatialNucleusBoundaries?: DecodedBoundaries | null;
+  spatialSpots?: DecodedSpots | null;
+  spatialLoading?: boolean;
+  spatialError?: string | null;
   getChannelHistogram: (channelIndex: number) => ChannelHistogram | undefined;
   isChannelHistogramLoading: (channelIndex: number) => boolean;
   onTabChange: (tab: InspectorTab) => void;
@@ -41,6 +56,11 @@ export interface InspectorPanelProps {
   onAutoContrastVisible: () => Promise<void>;
   onUpdateBrightfield: (patch: Partial<BrightfieldRenderConfig>) => void;
   onResetBrightfield: () => void;
+  onUpdateSpatialSettings?: (patch: Partial<SpatialLayerSettings>) => void;
+  onToggleSpatialGene?: (geneId: number) => void;
+  onSelectTop5SpatialGenes?: () => void;
+  onClearSpatialGenes?: () => void;
+  onSetSpatialGeneColor?: (geneId: number, rgb: [number, number, number]) => void;
   open: boolean;
   onToggleOpen: () => void;
 }
@@ -51,6 +71,14 @@ export function InspectorPanel({
   brightfieldConfig,
   activeTab,
   zIndex,
+  spatialSummary = null,
+  spatialSettings,
+  spatialTranscripts = null,
+  spatialCellBoundaries = null,
+  spatialNucleusBoundaries = null,
+  spatialSpots = null,
+  spatialLoading = false,
+  spatialError = null,
   getChannelHistogram,
   isChannelHistogramLoading,
   onTabChange,
@@ -63,6 +91,11 @@ export function InspectorPanel({
   onAutoContrastVisible,
   onUpdateBrightfield,
   onResetBrightfield,
+  onUpdateSpatialSettings,
+  onToggleSpatialGene,
+  onSelectTop5SpatialGenes,
+  onClearSpatialGenes,
+  onSetSpatialGeneColor,
   open,
   onToggleOpen,
 }: InspectorPanelProps) {
@@ -156,7 +189,7 @@ export function InspectorPanel({
             data-testid="tab-channels"
             type="button"
             onClick={() => onTabChange('channels')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition ${
+            className={`flex flex-1 items-center justify-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
               activeTab === 'channels'
                 ? 'bg-[#1E2636] text-cyan-300 shadow-sm'
                 : 'text-slate-400 hover:text-slate-200'
@@ -165,11 +198,26 @@ export function InspectorPanel({
             <SlidersHorizontal className="h-3.5 w-3.5" />
             {isFluorescence ? 'Channels' : 'Adjust'}
           </button>
+          {spatialSummary !== null && (
+            <button
+              data-testid="tab-spatial"
+              type="button"
+              onClick={() => onTabChange('spatial')}
+              className={`flex flex-1 items-center justify-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
+                activeTab === 'spatial'
+                  ? 'bg-[#1E2636] text-cyan-300 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              Spatial
+            </button>
+          )}
           <button
             data-testid="tab-info"
             type="button"
             onClick={() => onTabChange('info')}
-            className={`flex flex-1 items-center justify-center gap-1.5 rounded px-2.5 py-1 text-xs font-medium transition ${
+            className={`flex flex-1 items-center justify-center gap-1 rounded px-2 py-1 text-xs font-medium transition ${
               activeTab === 'info'
                 ? 'bg-[#1E2636] text-cyan-300 shadow-sm'
                 : 'text-slate-400 hover:text-slate-200'
@@ -193,7 +241,23 @@ export function InspectorPanel({
 
       {/* Tab Body */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {activeTab === 'info' ? (
+        {activeTab === 'spatial' && spatialSummary !== null && spatialSettings ? (
+          <SpatialTab
+            summary={spatialSummary}
+            settings={spatialSettings}
+            transcripts={spatialTranscripts}
+            cellBoundaries={spatialCellBoundaries}
+            nucleusBoundaries={spatialNucleusBoundaries}
+            spots={spatialSpots}
+            loading={spatialLoading}
+            error={spatialError}
+            onUpdateSettings={(patch) => onUpdateSpatialSettings?.(patch)}
+            onToggleGene={(geneId) => onToggleSpatialGene?.(geneId)}
+            onSelectTop5Genes={() => onSelectTop5SpatialGenes?.()}
+            onClearGenes={() => onClearSpatialGenes?.()}
+            onSetGeneColor={(geneId, rgb) => onSetSpatialGeneColor?.(geneId, rgb)}
+          />
+        ) : activeTab === 'info' ? (
           <MetadataTab source={source} />
         ) : isFluorescence ? (
           <div className="space-y-2.5 p-3">

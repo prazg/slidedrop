@@ -7,27 +7,43 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { SlideSource, TileCacheLike } from '../core/types';
+import type {
+  DecodedBoundaries,
+  DecodedSpots,
+  DecodedTranscripts,
+  SlideSource,
+  TileCacheLike,
+} from '../core/types';
 import {
   fitCameraToSlide,
   screenToSlide,
   zoomAtPoint,
   type CameraState,
 } from '../renderer/camera';
+import { WebGLSpatialOverlay } from '../renderer/spatialOverlay';
 import {
   WebGLTileRenderer,
   type BrightfieldRenderConfig,
   type ChannelRenderConfig,
 } from '../renderer/tileRenderer';
+import type { SpatialLayerSettings, SpatialPickState } from '../state/bridgeStore';
 import type {
   MeasurementItem,
   MeasurementPoint,
   ViewerTool,
 } from '../state/viewerStore';
+import { InspectPopover } from './InspectPopover';
 import { MeasurementOverlay } from './MeasurementOverlay';
 import { Minimap } from './Minimap';
 import { ScaleBar } from './ScaleBar';
 import { ZStackBar } from './ZStackBar';
+
+export interface ViewportSpatialData {
+  transcripts: DecodedTranscripts | null;
+  cellBoundaries: DecodedBoundaries | null;
+  nucleusBoundaries: DecodedBoundaries | null;
+  spots: DecodedSpots | null;
+}
 
 export interface ViewportCanvasHandle {
   fitToSlide: () => void;
@@ -37,6 +53,7 @@ export interface ViewportCanvasHandle {
   rotate90: () => void;
   resetRotation: () => void;
   getCanvas: () => HTMLCanvasElement | null;
+  getOverlayCanvas: () => HTMLCanvasElement | null;
   getCamera: () => CameraState;
   commitDraftMeasurement: () => void;
   cancelDraftMeasurement: () => void;
@@ -52,10 +69,23 @@ export interface ViewportCanvasProps {
   measurements: MeasurementItem[];
   cursorSlidePos: MeasurementPoint | null;
   minimapVisible?: boolean;
+  hasSpatialOverlays?: boolean;
+  spatialData?: ViewportSpatialData;
+  spatialSettings?: SpatialLayerSettings;
+  pickState?: SpatialPickState | null;
   onZChange: (z: number) => void;
   onAddMeasurement: (item: MeasurementItem) => void;
   onRemoveMeasurement: (id: string) => void;
   onCursorMove: (pos: MeasurementPoint | null) => void;
+  onViewportChange?: (camera: CameraState, viewW: number, viewH: number) => void;
+  onInspectPoint?: (
+    slideX: number,
+    slideY: number,
+    screenX: number,
+    screenY: number,
+    zoom: number
+  ) => void;
+  onDismissPick?: () => void;
 }
 
 const MIN_ZOOM_FLOOR = 1e-4;
@@ -100,18 +130,35 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       measurements,
       cursorSlidePos,
       minimapVisible = true,
+      hasSpatialOverlays = false,
+      spatialData,
+      spatialSettings,
+      pickState = null,
       onZChange,
       onAddMeasurement,
       onRemoveMeasurement,
       onCursorMove,
+      onViewportChange,
+      onInspectPoint,
+      onDismissPick,
     },
     ref
   ) {
     const containerRef = useRef<HTMLDivElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
+    const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
     const rendererRef = useRef<WebGLTileRenderer | null>(null);
+    const overlayRef = useRef<WebGLSpatialOverlay | null>(null);
     const rafRef = useRef<number | null>(null);
     const lastSlideIdRef = useRef<string | null>(null);
+    const hasSpatialOverlaysRef = useRef(hasSpatialOverlays);
+    hasSpatialOverlaysRef.current = hasSpatialOverlays;
+    const onViewportChangeRef = useRef(onViewportChange);
+    onViewportChangeRef.current = onViewportChange;
+    const onInspectPointRef = useRef(onInspectPoint);
+    onInspectPointRef.current = onInspectPoint;
+    const toolRef = useRef(tool);
+    toolRef.current = tool;
 
     const [viewSize, setViewSize] = useState<{ w: number; h: number }>({ w: 800, h: 600 });
     const viewSizeRef = useRef(viewSize);
@@ -155,6 +202,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       rafRef.current = window.requestAnimationFrame(() => {
         rafRef.current = null;
         rendererRef.current?.render();
+        overlayRef.current?.render();
       });
     }, []);
 
@@ -163,7 +211,12 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         cameraRef.current = next;
         setCameraState(next);
         rendererRef.current?.setCamera(next);
+        overlayRef.current?.setCamera(next);
         scheduleRender();
+        if (hasSpatialOverlaysRef.current) {
+          const { w, h } = viewSizeRef.current;
+          onViewportChangeRef.current?.(next, w, h);
+        }
       },
       [scheduleRender]
     );
@@ -242,6 +295,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         rotate90,
         resetRotation,
         getCanvas: () => canvasRef.current,
+        getOverlayCanvas: () => overlayCanvasRef.current,
         getCamera: () => cameraRef.current,
         commitDraftMeasurement,
         cancelDraftMeasurement,
@@ -299,7 +353,9 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         const firstMeasure = lastSlideIdRef.current !== source.id;
         viewSizeRef.current = nextSize;
         setViewSize(nextSize);
-        rendererRef.current?.resize(w, h, window.devicePixelRatio || 1);
+        const dpr = window.devicePixelRatio || 1;
+        rendererRef.current?.resize(w, h, dpr);
+        overlayRef.current?.resize(w, h, dpr);
         if (firstMeasure || (prev.w === 800 && prev.h === 600)) {
           const fitted = fitCameraToSlide(
             source.metadata.width,
@@ -311,6 +367,10 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
           cameraRef.current = fitted;
           setCameraState(fitted);
           rendererRef.current?.setCamera(fitted);
+          overlayRef.current?.setCamera(fitted);
+        }
+        if (hasSpatialOverlaysRef.current) {
+          onViewportChangeRef.current?.(cameraRef.current, w, h);
         }
         scheduleRender();
       };
@@ -370,6 +430,108 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
       rendererRef.current?.setZIndex(zIndex);
       scheduleRender();
     }, [zIndex, scheduleRender]);
+
+    // Manage WebGLSpatialOverlay lifecycle synchronized to the base tile renderer
+    useEffect(() => {
+      if (!hasSpatialOverlays) {
+        overlayRef.current?.dispose();
+        overlayRef.current = null;
+        return;
+      }
+
+      const canvas = overlayCanvasRef.current;
+      if (!canvas) return;
+      if (!overlayRef.current) {
+        try {
+          overlayRef.current = new WebGLSpatialOverlay(canvas);
+        } catch {
+          overlayRef.current = null;
+        }
+      }
+
+      const overlay = overlayRef.current;
+      const { w, h } = viewSizeRef.current;
+      if (overlay) {
+        overlay.resize(w, h, window.devicePixelRatio || 1);
+        overlay.setCamera(cameraRef.current);
+        if (spatialSettings) {
+          overlay.setOptions({
+            showTranscripts: spatialSettings.showTranscripts,
+            showCellBoundaries: spatialSettings.showCellBoundaries,
+            showNucleusBoundaries: spatialSettings.showNucleusBoundaries,
+            showSpots: spatialSettings.showSpots,
+            pointSizePx: spatialSettings.pointSizePx,
+            transcriptOpacity: spatialSettings.transcriptOpacity,
+            boundaryOpacity: spatialSettings.boundaryOpacity,
+            spotOpacity: spatialSettings.spotOpacity,
+            geneColorMap: spatialSettings.geneColorMap,
+          });
+        }
+        if (spatialData) {
+          overlay.setTranscripts(spatialData.transcripts);
+          overlay.setCellBoundaries(spatialData.cellBoundaries);
+          overlay.setNucleusBoundaries(spatialData.nucleusBoundaries);
+          overlay.setSpots(spatialData.spots);
+        }
+        scheduleRender();
+      }
+
+      onViewportChangeRef.current?.(cameraRef.current, w, h);
+
+      return () => {
+        overlayRef.current?.dispose();
+        overlayRef.current = null;
+      };
+      // Re-run only when overlay availability toggles; data/options sync below.
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [hasSpatialOverlays]);
+
+    // Sync spatial render options
+    useEffect(() => {
+      const overlay = overlayRef.current;
+      if (!overlay || !spatialSettings) return;
+      overlay.setOptions({
+        showTranscripts: spatialSettings.showTranscripts,
+        showCellBoundaries: spatialSettings.showCellBoundaries,
+        showNucleusBoundaries: spatialSettings.showNucleusBoundaries,
+        showSpots: spatialSettings.showSpots,
+        pointSizePx: spatialSettings.pointSizePx,
+        transcriptOpacity: spatialSettings.transcriptOpacity,
+        boundaryOpacity: spatialSettings.boundaryOpacity,
+        spotOpacity: spatialSettings.spotOpacity,
+        geneColorMap: spatialSettings.geneColorMap,
+      });
+      scheduleRender();
+    }, [spatialSettings, scheduleRender]);
+
+    // Sync spatial GPU geometry buffers
+    useEffect(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      overlay.setTranscripts(spatialData?.transcripts ?? null);
+      scheduleRender();
+    }, [spatialData?.transcripts, scheduleRender]);
+
+    useEffect(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      overlay.setCellBoundaries(spatialData?.cellBoundaries ?? null);
+      scheduleRender();
+    }, [spatialData?.cellBoundaries, scheduleRender]);
+
+    useEffect(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      overlay.setNucleusBoundaries(spatialData?.nucleusBoundaries ?? null);
+      scheduleRender();
+    }, [spatialData?.nucleusBoundaries, scheduleRender]);
+
+    useEffect(() => {
+      const overlay = overlayRef.current;
+      if (!overlay) return;
+      overlay.setSpots(spatialData?.spots ?? null);
+      scheduleRender();
+    }, [spatialData?.spots, scheduleRender]);
 
     const getLocalPos = (clientX: number, clientY: number): { x: number; y: number } => {
       const rect = containerRef.current?.getBoundingClientRect();
@@ -460,7 +622,10 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         return;
       }
 
-      if (drag.mode === 'pan' && (!draftKindRef.current || drag.moved)) {
+      if (
+        drag.mode === 'pan' &&
+        ((!draftKindRef.current && toolRef.current !== 'inspect') || drag.moved)
+      ) {
         const c = Math.cos(drag.startCam.rotationRad);
         const s = Math.sin(drag.startCam.rotationRad);
         const worldDx = (dx * c + dy * s) / Math.max(drag.startCam.zoom, 1e-9);
@@ -483,17 +648,26 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
         dragStateRef.current = { ...drag, mode: 'idle' };
       }
 
-      // Clean click (no drag) in ruler or area mode appends a vertex.
+      // Clean click (no drag) in inspect, ruler, or area mode
       if (
         e.target === canvasRef.current &&
         !drag.moved &&
-        draftKindRef.current &&
         e.button === 0
       ) {
         const { w, h } = viewSizeRef.current;
         const slidePt = screenToSlide(cameraRef.current, w, h, pos.x, pos.y);
-        setDraftPoints((prev) => [...prev, slidePt]);
-        setPreviewPoint(slidePt);
+        if (toolRef.current === 'inspect') {
+          onInspectPointRef.current?.(
+            slidePt.x,
+            slidePt.y,
+            pos.x,
+            pos.y,
+            cameraRef.current.zoom
+          );
+        } else if (draftKindRef.current) {
+          setDraftPoints((prev) => [...prev, slidePt]);
+          setPreviewPoint(slidePt);
+        }
       }
     };
 
@@ -529,7 +703,7 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
     }, [source.metadata.width, source.metadata.height, updateCamera]);
 
     const cursorClass =
-      draftKind !== null
+      draftKind !== null || tool === 'inspect'
         ? 'cursor-crosshair'
         : dragStateRef.current.mode === 'pan'
           ? 'cursor-grabbing'
@@ -558,6 +732,12 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
           onDoubleClick={handleDoubleClick}
         />
 
+        <canvas
+          ref={overlayCanvasRef}
+          data-testid="spatial-overlay-canvas"
+          className="pointer-events-none absolute inset-0 block h-full w-full"
+        />
+
         {webglError && (
           <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-[#0B0E14]/95 p-6">
             <div className="max-w-md rounded-xl border border-rose-500/40 bg-[#121722] p-5 text-center shadow-2xl">
@@ -583,13 +763,24 @@ export const ViewportCanvas = forwardRef<ViewportCanvasHandle, ViewportCanvasPro
           onRemoveMeasurement={onRemoveMeasurement}
         />
 
-        {/* Top-center measurement hint pill */}
-        {draftKind !== null && (
+        {/* Top-center tool hint pill */}
+        {(draftKind !== null || tool === 'inspect') && (
           <div className="pointer-events-none absolute left-1/2 top-3 -translate-x-1/2 rounded-full border border-cyan-500/40 bg-[#121722]/90 px-3.5 py-1 text-[11px] text-cyan-200 shadow-lg backdrop-blur-sm">
-            {draftKind === 'distance'
-              ? 'Ruler: click vertices · double-click or Enter to finish · Esc to cancel'
-              : 'Area: click 3+ vertices · double-click or Enter to close · Esc to cancel'}
+            {tool === 'inspect'
+              ? 'Inspect: click a cell or spot · drag to pan · Esc to exit'
+              : draftKind === 'distance'
+                ? 'Ruler: click vertices · double-click or Enter to finish · Esc to cancel'
+                : 'Area: click 3+ vertices · double-click or Enter to close · Esc to cancel'}
           </div>
+        )}
+
+        {pickState && (
+          <InspectPopover
+            pick={pickState}
+            viewportWidth={viewSize.w}
+            viewportHeight={viewSize.h}
+            onClose={() => onDismissPick?.()}
+          />
         )}
 
         {/* Bottom-left: Minimap */}

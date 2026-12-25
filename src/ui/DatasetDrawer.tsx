@@ -6,22 +6,33 @@ import {
   Microscope,
   PanelLeftClose,
   PanelLeftOpen,
+  Plug,
   Sparkles,
 } from 'lucide-react';
 import { useMemo } from 'react';
 import type { SyntheticDemoVariant } from '../adapters/synthetic/SyntheticDemoSlideSource';
-import type { DatasetEntry, UnsupportedFileNotice } from '../core/types';
+import type {
+  BridgeDatasetInfo,
+  DatasetEntry,
+  UnsupportedFileNotice,
+} from '../core/types';
 
 export interface DatasetDrawerProps {
   datasets: DatasetEntry[];
   unsupported: UnsupportedFileNotice[];
   activeDatasetId: string | null;
+  bridgeDatasets?: BridgeDatasetInfo[];
+  bridgeConnected?: boolean;
   open: boolean;
   onToggleOpen: () => void;
   onSelectDataset: (datasetId: string) => void;
+  onSelectBridgeDataset?: (datasetId: string) => void;
+  onOpenBridgeModal?: () => void;
   onOpenDemo: (variant: SyntheticDemoVariant) => void;
   onOpenFolder: () => void;
 }
+
+const BRIDGE_SUPPORTED_EXTENSIONS = new Set(['.czi', '.isyntax', '.vsi']);
 
 function kindBadge(kind: DatasetEntry['kind']): string {
   switch (kind) {
@@ -48,9 +59,13 @@ export function DatasetDrawer({
   datasets,
   unsupported,
   activeDatasetId,
+  bridgeDatasets = [],
+  bridgeConnected = false,
   open,
   onToggleOpen,
   onSelectDataset,
+  onSelectBridgeDataset,
+  onOpenBridgeModal,
   onOpenDemo,
   onOpenFolder,
 }: DatasetDrawerProps) {
@@ -158,33 +173,122 @@ export function DatasetDrawer({
           </div>
         )}
 
+        {/* Local Bridge (127.0.0.1) datasets */}
+        {(bridgeConnected || bridgeDatasets.length > 0) && (
+          <div className="space-y-1.5 border-t border-[#1E2636] pt-3">
+            <div className="flex items-center justify-between px-1.5">
+              <span className="text-[10px] font-semibold uppercase tracking-wider text-emerald-400/90">
+                Local Bridge (127.0.0.1)
+              </span>
+              {onOpenBridgeModal && (
+                <button
+                  type="button"
+                  onClick={onOpenBridgeModal}
+                  className="text-[10px] text-slate-400 transition hover:text-cyan-300"
+                >
+                  Manage
+                </button>
+              )}
+            </div>
+            {bridgeDatasets.length > 0 ? (
+              bridgeDatasets.map((ds) => {
+                const active = activeDatasetId === `bridge:${ds.id}`;
+                return (
+                  <button
+                    key={ds.id}
+                    type="button"
+                    disabled={!ds.readerAvailable}
+                    onClick={() => onSelectBridgeDataset?.(ds.id)}
+                    className={`flex w-full items-start gap-2 rounded-lg border px-2 py-2 text-left transition ${
+                      active
+                        ? 'border-emerald-500/50 bg-emerald-500/10 text-emerald-100'
+                        : ds.readerAvailable
+                          ? 'border-transparent bg-[#0B0E14]/40 text-slate-300 hover:border-[#2B374D] hover:bg-[#161D2B]'
+                          : 'cursor-not-allowed border-[#1E2636] bg-[#0B0E14]/30 text-slate-500 opacity-75'
+                    }`}
+                  >
+                    <Plug
+                      className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                        active
+                          ? 'text-emerald-300'
+                          : ds.readerAvailable
+                            ? 'text-emerald-400/80'
+                            : 'text-slate-600'
+                      }`}
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-xs font-medium" title={ds.label}>
+                        {ds.label}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1">
+                        <span className="rounded bg-[#1E2636] px-1.5 py-0.5 font-mono text-[9px] uppercase text-slate-400">
+                          {ds.formatLabel}
+                        </span>
+                        {ds.hasSpatial && (
+                          <span className="rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9px] uppercase text-cyan-300">
+                            {ds.spatialKind || 'Spatial'}
+                          </span>
+                        )}
+                      </div>
+                      {!ds.readerAvailable && ds.installHint && (
+                        <div className="mt-1 font-mono text-[9px] text-amber-300/80">
+                          {ds.installHint}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="rounded-lg border border-dashed border-[#1E2636] bg-[#0B0E14]/40 px-2.5 py-2 text-[11px] text-slate-500">
+                No bridge datasets found.
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Unsupported Vendor Format cards */}
         {unsupported.length > 0 && (
           <div className="space-y-1.5">
             <div className="px-1.5 text-[10px] font-semibold uppercase tracking-wider text-amber-400/90">
               Conversion Required ({unsupported.length})
             </div>
-            {unsupported.map((notice) => (
-              <div
-                key={notice.path}
-                className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5 text-[11px]"
-              >
-                <div className="flex items-start gap-1.5 text-amber-200">
-                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
-                  <div className="min-w-0">
-                    <div className="truncate font-medium" title={notice.path}>
-                      {notice.formatName}
-                    </div>
-                    <div className="truncate font-mono text-[10px] text-amber-300/70">
-                      {notice.path}
+            {unsupported.map((notice) => {
+              const bridgeSupported = BRIDGE_SUPPORTED_EXTENSIONS.has(
+                notice.extension.toLowerCase()
+              );
+              return (
+                <div
+                  key={notice.path}
+                  className="rounded-lg border border-amber-500/25 bg-amber-500/5 p-2.5 text-[11px]"
+                >
+                  <div className="flex items-start gap-1.5 text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                    <div className="min-w-0">
+                      <div className="truncate font-medium" title={notice.path}>
+                        {notice.formatName}
+                      </div>
+                      <div className="truncate font-mono text-[10px] text-amber-300/70">
+                        {notice.path}
+                      </div>
                     </div>
                   </div>
+                  <p className="mt-1.5 text-[10px] leading-relaxed text-slate-400">
+                    {notice.conversionHint}
+                  </p>
+                  {bridgeSupported && onOpenBridgeModal && (
+                    <button
+                      type="button"
+                      onClick={onOpenBridgeModal}
+                      className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-[10px] font-medium text-emerald-200 transition hover:bg-emerald-500/20"
+                    >
+                      <Plug className="h-3 w-3" />
+                      Connect Local Bridge
+                    </button>
+                  )}
                 </div>
-                <p className="mt-1.5 text-[10px] leading-relaxed text-slate-400">
-                  {notice.conversionHint}
-                </p>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 

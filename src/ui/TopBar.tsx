@@ -1,5 +1,6 @@
 import {
   Camera,
+  Crosshair,
   FileUp,
   FolderOpen,
   Hand,
@@ -7,6 +8,7 @@ import {
   Maximize2,
   Microscope,
   Pentagon,
+  Plug,
   RotateCw,
   Ruler,
   Scan,
@@ -22,9 +24,12 @@ export interface TopBarProps {
   coiStatus: CoiStatus;
   tool: ViewerTool;
   measurementCount: number;
+  bridgeConnected?: boolean;
+  hasSpatialOverlays?: boolean;
   onGoHome: () => void;
   onOpenFiles: () => void;
   onOpenFolder: () => void;
+  onOpenBridgeModal?: () => void;
   onToolChange: (tool: ViewerTool) => void;
   onFit: () => void;
   onZoomOneToOne: () => void;
@@ -39,9 +44,12 @@ export function TopBar({
   coiStatus,
   tool,
   measurementCount,
+  bridgeConnected = false,
+  hasSpatialOverlays = false,
   onGoHome,
   onOpenFiles,
   onOpenFolder,
+  onOpenBridgeModal,
   onToolChange,
   onFit,
   onZoomOneToOne,
@@ -144,6 +152,24 @@ export function TopBar({
               <Pentagon className="h-3.5 w-3.5" />
               <span className="hidden md:inline">Area</span>
             </button>
+            {hasSpatialOverlays && (
+              <button
+                data-testid="tool-inspect"
+                type="button"
+                onClick={() => onToolChange('inspect')}
+                title="Inspect cell or spot (P)"
+                aria-label="Inspect tool"
+                aria-pressed={tool === 'inspect'}
+                className={`inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+                  tool === 'inspect'
+                    ? 'bg-[#1E2636] text-cyan-300 shadow-sm'
+                    : 'text-slate-400 hover:text-slate-100'
+                }`}
+              >
+                <Crosshair className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Inspect</span>
+              </button>
+            )}
           </div>
 
           {measurementCount > 0 && (
@@ -213,6 +239,25 @@ export function TopBar({
           <ShieldCheck className="h-3.5 w-3.5" />
           <span>Local Only · {coiStatus.offlineReady ? 'Offline Ready' : 'Zero Upload'}</span>
         </div>
+
+        <button
+          data-testid="bridge-btn"
+          type="button"
+          onClick={onOpenBridgeModal}
+          title={
+            bridgeConnected
+              ? 'Connected to local SlideDrop bridge (127.0.0.1)'
+              : 'Connect to local SlideDrop bridge'
+          }
+          className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition ${
+            bridgeConnected
+              ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300 hover:bg-emerald-500/20'
+              : 'border-[#1E2636] bg-[#0B0E14]/80 text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200'
+          }`}
+        >
+          <Plug className="h-3.5 w-3.5" />
+          <span>{bridgeConnected ? 'Bridge · 127.0.0.1' : 'Bridge'}</span>
+        </button>
 
         <button
           type="button"

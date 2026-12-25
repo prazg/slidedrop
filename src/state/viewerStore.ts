@@ -41,8 +41,8 @@ export interface MeasurementItem {
   points: MeasurementPoint[];
 }
 
-export type ViewerTool = 'pan' | 'distance' | 'area';
-export type InspectorTab = 'channels' | 'info';
+export type ViewerTool = 'pan' | 'distance' | 'area' | 'inspect';
+export type InspectorTab = 'channels' | 'info' | 'spatial';
 
 export interface ViewerErrorBanner {
   title: string;
@@ -240,6 +240,13 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
       await applyNewSource(nextSource, datasetId);
     },
     [applyNewSource]
+  );
+
+  const openExternalSource = useCallback(
+    async (nextSource: SlideSource, activeId?: string) => {
+      await openSlideSource(nextSource, activeId ?? null);
+    },
+    [openSlideSource]
   );
 
   const openDatasetEntry = useCallback(
@@ -593,6 +600,7 @@ export function useViewerStore(options?: UseViewerStoreOptions) {
     ingestFilesAndDirs,
     selectDataset,
     openSlideSource,
+    openExternalSource,
     openDemo,
     returnToLanding,
     setChannelConfig,
