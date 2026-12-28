@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: "SlideDrop: Local Zero-Upload Browser Viewer for Gigapixel WSI Pathology and Spatial Bioimaging"
+message: "If you use SlideDrop in your research, pathology workflows, or educational materials, please cite this software."
+type: software
+authors:
+  - family-names: "Ghimire"
+    given-names: "Prajwal"
+    orcid: "https://orcid.org/0000-0003-2884-956X"
+    affiliation: "The Francis Crick Institute; King's College London (KCL-BMEIS); King's College Hospital, London; NAAMII Nepal"
+version: "0.1.0"
+date-released: "2026-12-25"
+license: MIT
+repository-code: "https://github.com/prazg/slidedrop"
+url: "https://prazg.github.io/slidedrop/"
+keywords:
+  - digital-pathology
+  - whole-slide-imaging
+  - spatial-transcriptomics
+  - ome-tiff
+  - ome-zarr
+  - xenium
+  - visium
+  - webgl2
+  - webassembly
+abstract: >-
+  SlideDrop is a 100% client-side, zero-upload browser viewer for gigapixel
+  whole-slide pathology images (SVS, NDPI, MRXS, DICOM), pyramidal OME-TIFF
+  and OME-Zarr (NGFF v0.4/v0.5), Akoya QPTIFF, and 10x Xenium and Visium
+  spatial bioimaging datasets, built with WebGL2, WebAssembly, and an optional
+  loopback Python bridge.
